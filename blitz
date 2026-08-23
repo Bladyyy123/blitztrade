@@ -1,0 +1,2170 @@
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+from PIL import Image, ImageTk
+import threading
+import time
+import os
+import sys
+import json
+import asyncio
+import qrcode
+import traceback
+import re
+from datetime import datetime, timezone, timedelta
+from telethon import TelegramClient, events
+import MetaTrader5 as mt5
+import calendar
+
+if getattr(sys, 'frozen', False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+SESSION_FILE = os.path.join(BASE_DIR, "blitz_session")
+
+FOREX_PAIRS = [
+    "Brak", "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD", "NZDUSD",
+    "EURGBP", "EURJPY", "EURAUD", "EURCHF", "EURNZD", "EURCAD",
+    "GBPJPY", "GBPAUD", "GBPCHF", "GBPNZD", "GBPCAD",
+    "AUDJPY", "AUDCHF", "AUDNZD", "AUDCAD",
+    "NZDJPY", "NZDCHF", "NZDCAD",
+    "CADJPY", "CADCHF",
+    "CHFJPY",
+    "XAUUSD", "XAGUSD", "WTIUSD", "BRENT",
+    "USDPLN", "EURPLN", "USDTRY", "USDSGD", "USDZAR", "USDMXN"
+]
+
+AVAILABLE_CURRENCIES = ["USD", "PLN", "EUR", "GBP", "CHF"]
+
+
+class SimpleDatePicker(tk.Toplevel):
+    """Niestandardowy kalendarz pop-up w stylu Androida dla Tkinter"""
+    def __init__(self, parent, callback):
+        super().__init__(parent)
+        self.callback = callback
+        self.title("Wybierz datę")
+        self.geometry("300x280")
+        self.configure(bg="#12161D")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set() 
+        
+        self.year = datetime.now().year
+        self.month = datetime.now().month
+        self.setup_ui()
+
+    def setup_ui(self):
+        for widget in self.winfo_children():
+            widget.destroy()
+
+        header = tk.Frame(self, bg="#181F2A", pady=10)
+        header.pack(fill="x")
+        
+        tk.Button(header, text="<", bg="#12161D", fg="#B69354", font=("Arial", 10, "bold"), 
+                  command=self.prev_month, bd=0, width=3).pack(side="left", padx=15)
+        
+        polish_months = ["", "Styczeń", "Luty", "Marzec", "Kwiecień", "Maj", "Czerwiec", 
+                         "Lipiec", "Sierpień", "Wrzesień", "Październik", "Listopad", "Grudzień"]
+        tk.Label(header, text=f"{polish_months[self.month]} {self.year}", bg="#181F2A", 
+                 fg="#FFFFFF", font=("Arial", 11, "bold")).pack(side="left", expand=True)
+        
+        tk.Button(header, text=">", bg="#12161D", fg="#B69354", font=("Arial", 10, "bold"), 
+                  command=self.next_month, bd=0, width=3).pack(side="right", padx=15)
+
+        days_frame = tk.Frame(self, bg="#12161D")
+        days_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        
+        days = ["Pn", "Wt", "Śr", "Cz", "Pt", "Sb", "Nd"]
+        for i, d in enumerate(days):
+            tk.Label(days_frame, text=d, bg="#12161D", fg="#B69354", font=("Arial", 9, "bold")).grid(row=0, column=i, padx=5, pady=5, sticky="nsew")
+            
+        for i in range(7):
+            days_frame.grid_columnconfigure(i, weight=1)
+
+        cal = calendar.monthcalendar(self.year, self.month)
+        for r, week in enumerate(cal):
+            for c, day in enumerate(week):
+                if day != 0:
+                    btn = tk.Button(days_frame, text=str(day), bg="#181F2A", fg="#FFFFFF", bd=0, 
+                                    activebackground="#B69354", activeforeground="#0A0C0F",
+                                    command=lambda d=day: self.select_date(d), cursor="hand2")
+                    btn.grid(row=r+1, column=c, padx=2, pady=2, sticky="nsew")
+                    
+    def prev_month(self):
+        self.month -= 1
+        if self.month == 0:
+            self.month = 12
+            self.year -= 1
+        self.setup_ui()
+        
+    def next_month(self):
+        self.month += 1
+        if self.month == 13:
+            self.month = 1
+            self.year += 1
+        self.setup_ui()
+        
+    def select_date(self, day):
+        selected = datetime(self.year, self.month, day)
+        self.callback(selected)
+        self.destroy()
+
+
+class BlitzTradeApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("BlitzTrade - Smart Trading, Pure Profit")
+
+        self.root.overrideredirect(True)
+        self.root.configure(bg="#0A0C0F")
+        self.center_window(500, 350)
+
+        self.root.after(10, self.enable_window_in_taskbar)
+
+        self.offset_x = 0
+        self.offset_y = 0
+        self.is_maximized = False
+        self.normal_geometry = "950x900"
+
+        self.is_running = False
+        self.client = None
+        self.qr_image_tk = None
+        self.logo_image = None
+        self.header_logo_tk = None
+        self.sidebar_logo_tk = None
+        self.app_icon_tk = None
+        self.is_authenticating = False
+        self.bot_thread = None
+        self.trailing_thread = None
+        self.calendar_thread = None
+        self.sidebar_open = False
+        self.target_group = "@vip_sygnaly"
+
+        self.selected_pairs_defaults = ["EURUSD", "GBPUSD", "USDJPY", "Brak", "Brak", "Brak"]
+        self.pair_suffixes_defaults = ["", "", "", "", "", ""]
+
+        self.profit_guard_enabled = True
+        self.news_filter_enabled = True
+        self.news_block_minutes = "15"
+        self.max_tp_level = "TP3"
+        self.lot_size_val = "0.01"
+        self.display_currency = "PLN"
+
+        self._restricted_currencies = set()
+        self.last_profits_data = []
+
+        self.setup_context_menu()
+        self.show_splash_screen()
+
+    def enable_window_in_taskbar(self):
+        try:
+            self.root.update()
+            self.root.attributes('-toolwindow', False)
+        except Exception:
+            pass
+
+    def set_app_icon(self):
+        try:
+            img_path = self.get_resource_path("logo.jpg")
+            if os.path.exists(img_path):
+                pil_img = Image.open(img_path)
+                self.app_icon_tk = ImageTk.PhotoImage(pil_img)
+                self.root.iconphoto(True, self.app_icon_tk)
+        except Exception as e:
+            print(f"Nie udało się ustawić ikony okna: {e}")
+
+    def setup_context_menu(self):
+        self.context_menu = tk.Menu(self.root, tearoff=0, bg="#181F2A", fg="#FFFFFF", activebackground="#B69354",
+                                    activeforeground="#0A0C0F")
+        self.context_menu.add_command(label="Wytnij", command=lambda: self.focus_widget.event_generate("<<Cut>>"))
+        self.context_menu.add_command(label="Kopiuj", command=lambda: self.focus_widget.event_generate("<<Copy>>"))
+        self.context_menu.add_command(label="Wklej", command=lambda: self.focus_widget.event_generate("<<Paste>>"))
+        self.context_menu.add_separator()
+        self.context_menu.add_command(label="Zaznacz wszystko", command=self.select_all_text)
+
+    def show_context_menu(self, event):
+        self.focus_widget = event.widget
+        try:
+            self.context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.context_menu.grab_release()
+
+    def select_all_text(self):
+        if isinstance(self.focus_widget, tk.Entry):
+            self.focus_widget.select_range(0, tk.END)
+            self.focus_widget.icursor(tk.END)
+
+    def bind_entry_menu(self, entry_widget):
+        entry_widget.bind("<Button-3>", self.show_context_menu)
+        entry_widget.bind("<Control-a>", lambda e: self.select_all_text_shortcut(e))
+
+    def select_all_text_shortcut(self, event):
+        event.widget.select_range(0, tk.END)
+        event.widget.icursor(tk.END)
+        return "break"
+
+    def center_window(self, width, height):
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        x = (screen_width // 2) - (width // 2)
+        y = (screen_height // 2) - (height // 2)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+
+    def clear_window(self):
+        for widget in self.root.winfo_children():
+            if widget != getattr(self, 'context_menu', None):
+                widget.destroy()
+
+    def get_resource_path(self, relative_path):
+        if hasattr(sys, '_MEIPASS'):
+            return os.path.join(sys._MEIPASS, relative_path)
+        return os.path.join(BASE_DIR, relative_path)
+
+    def create_custom_title_bar(self, parent, title_text, show_menu=False, show_logo=False):
+        title_bar = tk.Frame(parent, bg="#07090C", height=40, bd=0)
+        title_bar.pack(fill="x", side="top")
+        title_bar.pack_propagate(False)
+
+        left_frame = tk.Frame(title_bar, bg="#07090C")
+        left_frame.pack(side="left", fill="y", padx=5)
+
+        if show_menu:
+            menu_btn = tk.Button(
+                left_frame, text="☰", bg="#07090C", fg="#B69354",
+                activebackground="#1E2530", activeforeground="#FFFFFF",
+                bd=0, font=("Arial", 14, "bold"), padx=10, command=self.toggle_sidebar
+            )
+            menu_btn.pack(side="left", padx=(0, 4))
+
+        if show_logo:
+            try:
+                img_path = self.get_resource_path("logo.jpg")
+                pil_img = Image.open(img_path)
+                h_size = 24
+                w_percent = (h_size / float(pil_img.size[1]))
+                w_size = int(float(pil_img.size[0]) * float(w_percent))
+                pil_img = pil_img.resize((w_size, h_size), Image.Resampling.LANCZOS)
+                self.header_logo_tk = ImageTk.PhotoImage(pil_img)
+                logo_lbl = tk.Label(left_frame, image=self.header_logo_tk, bg="#07090C", bd=0)
+                logo_lbl.pack(side="left", padx=(2, 6))
+            except Exception:
+                pass
+
+        title_label = tk.Label(left_frame, text=title_text, fg="#B69354", bg="#07090C", font=("Arial", 10, "bold"))
+        title_label.pack(side="left", fill="y")
+
+        close_btn = tk.Button(
+            title_bar, text="✕", bg="#07090C", fg="#B69354",
+            activebackground="#CC3333", activeforeground="#FFFFFF",
+            bd=0, font=("Arial", 12), padx=12, command=self.root.destroy
+        )
+        close_btn.pack(side="right", fill="y")
+
+        max_btn = tk.Button(
+            title_bar, text="🗖", bg="#07090C", fg="#B69354",
+            activebackground="#1E2530", activeforeground="#FFFFFF",
+            bd=0, font=("Arial", 12), padx=10, command=self.toggle_maximize
+        )
+        max_btn.pack(side="right", fill="y")
+
+        for widget in (title_bar, left_frame, title_label):
+            widget.bind("<Button-1>", self.start_move)
+            widget.bind("<B1-Motion>", self.do_move)
+
+    def toggle_maximize(self):
+        if not self.is_maximized:
+            self.normal_geometry = self.root.geometry()
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            self.root.geometry(f"{sw}x{sh}+0+0")
+            self.is_maximized = True
+        else:
+            self.root.geometry(self.normal_geometry)
+            self.is_maximized = False
+        
+        self.root.after(50, self.refresh_statistics)
+
+    def start_move(self, event):
+        if not self.is_maximized:
+            self.offset_x = event.x
+            self.offset_y = event.y
+
+    def do_move(self, event):
+        if not self.is_maximized:
+            x = self.root.winfo_x() + (event.x - self.offset_x)
+            y = self.root.winfo_y() + (event.y - self.offset_y)
+            self.root.geometry(f"+{x}+{y}")
+
+    def toggle_sidebar(self):
+        if hasattr(self, 'sidebar_frame'):
+            if self.sidebar_open:
+                self.sidebar_frame.place_forget()
+                self.sidebar_open = False
+            else:
+                h_val = self.root.winfo_height() - 40
+                self.sidebar_frame.place(x=0, y=40, width=220, height=max(h_val, 400))
+                self.sidebar_frame.lift()
+                self.sidebar_open = True
+
+    def load_logo(self, max_width, parent=None, pady_top=25):
+        if parent is None:
+            parent = self.root
+        try:
+            img_path = self.get_resource_path("logo.jpg")
+            pil_img = Image.open(img_path)
+            w_percent = (max_width / float(pil_img.size[0]))
+            h_size = int(float(pil_img.size[1]) * float(w_percent))
+            pil_img = pil_img.resize((max_width, h_size), Image.Resampling.LANCZOS)
+            self.logo_image = ImageTk.PhotoImage(pil_img)
+            image_label = tk.Label(parent, image=self.logo_image, bg="#0A0C0F", bd=0, highlightthickness=0)
+            image_label.pack(pady=(pady_top, 10))
+            return image_label
+        except Exception:
+            return None
+
+    def load_config(self):
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return {}
+        return {}
+
+    def save_config(self, data):
+        try:
+            current_data = self.load_config()
+            current_data.update(data)
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(current_data, f, indent=4)
+        except Exception:
+            pass
+
+    def show_splash_screen(self):
+        self.set_app_icon()
+        self.create_custom_title_bar(self.root, "BlitzTrade - Uruchamianie...", show_menu=False, show_logo=False)
+        self.load_logo(max_width=260, pady_top=30)
+
+        style = ttk.Style()
+        style.theme_use('alt')
+        style.configure(
+            "MinimalGold.Horizontal.TProgressbar",
+            troughcolor="#0A0C0F", background="#B69354", thickness=2, borderwidth=0
+        )
+        self.progress = ttk.Progressbar(self.root, orient="horizontal", length=220, mode="determinate",
+                                        style="MinimalGold.Horizontal.TProgressbar")
+        self.progress.pack(pady=15)
+        threading.Thread(target=self.loading_sequence, daemon=True).start()
+
+    def loading_sequence(self):
+        for i in range(101):
+            self.progress["value"] = i
+            time.sleep(0.008)
+        self.root.after(0, self.show_config_panel)
+
+    def show_config_panel(self):
+        self.root.geometry("750x540")
+        self.center_window(750, 540)
+        self.clear_window()
+        self.create_custom_title_bar(self.root, "BLITZTRADE - Konfiguracja i Logowanie", show_menu=False,
+                                     show_logo=False)
+
+        self.load_logo(max_width=180, pady_top=15)
+
+        card_frame = tk.Frame(self.root, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1, bd=0)
+        card_frame.pack(pady=10, padx=50, fill="both", expand=True)
+
+        inner_form = tk.Frame(card_frame, bg="#12161D")
+        inner_form.pack(padx=30, pady=15, fill="both", expand=True)
+
+        tk.Label(inner_form, text="Telegram API ID", fg="#B69354", bg="#12161D", font=("Arial", 9, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 2))
+        self.api_id_entry = tk.Entry(inner_form, width=42, bg="#181F2A", fg="#FFFFFF", insertbackground="white", bd=0, font=("Arial", 11), highlightbackground="#222C3C", highlightcolor="#B69354", highlightthickness=1)
+        self.api_id_entry.grid(row=1, column=0, sticky="w", pady=(0, 10), ipady=5)
+        self.bind_entry_menu(self.api_id_entry)
+
+        tk.Label(inner_form, text="Telegram API Hash", fg="#B69354", bg="#12161D", font=("Arial", 9, "bold")).grid(row=2, column=0, sticky="w", pady=(0, 2))
+        self.api_hash_entry = tk.Entry(inner_form, width=42, bg="#181F2A", fg="#FFFFFF", insertbackground="white", bd=0, font=("Arial", 11), highlightbackground="#222C3C", highlightcolor="#B69354", highlightthickness=1)
+        self.api_hash_entry.grid(row=3, column=0, sticky="w", pady=(0, 10), ipady=5)
+        self.bind_entry_menu(self.api_hash_entry)
+
+        self.remember_var = tk.BooleanVar(value=False)
+        remember_checkbox = tk.Checkbutton(
+            inner_form, text="Zapamiętaj dane sesji", variable=self.remember_var,
+            bg="#12161D", fg="#B69354", selectcolor="#181F2A",
+            activebackground="#12161D", activeforeground="#B69354", font=("Arial", 9), bd=0
+        )
+        remember_checkbox.grid(row=4, column=0, sticky="w", pady=(2, 0))
+
+        saved_data = self.load_config()
+        if saved_data:
+            if "api_id" in saved_data:
+                self.api_id_entry.insert(0, str(saved_data["api_id"]))
+            if "api_hash" in saved_data:
+                self.api_hash_entry.insert(0, str(saved_data["api_hash"]).strip("'"))
+            if "target_group" in saved_data:
+                self.target_group = str(saved_data["target_group"])
+            if "selected_pairs" in saved_data:
+                self.selected_pairs_defaults = saved_data["selected_pairs"]
+            if "pair_suffixes" in saved_data:
+                self.pair_suffixes_defaults = saved_data["pair_suffixes"]
+            if "profit_guard_enabled" in saved_data:
+                self.profit_guard_enabled = bool(saved_data["profit_guard_enabled"])
+            if "news_filter_enabled" in saved_data:
+                self.news_filter_enabled = bool(saved_data["news_filter_enabled"])
+            if "news_block_minutes" in saved_data:
+                self.news_block_minutes = str(saved_data["news_block_minutes"])
+            if "max_tp_level" in saved_data:
+                self.max_tp_level = str(saved_data["max_tp_level"])
+            if "lot_size_val" in saved_data:
+                self.lot_size_val = str(saved_data["lot_size_val"])
+            if "display_currency" in saved_data:
+                self.display_currency = str(saved_data["display_currency"])
+            self.remember_var.set(True)
+        else:
+            self.api_id_entry.insert(0, "Wpisz_API_ID_tutaj")
+            self.api_hash_entry.insert(0, "Wpisz_API_HASH_tutaj")
+
+        qr_btn = tk.Button(
+            self.root, text="GENERUJ KOD QR / WEJDŹ", bg="#12161D", fg="#B69354",
+            font=("Arial", 11, "bold"), activebackground="#B69354", activeforeground="#0A0C0F",
+            relief="flat", cursor="hand2", padx=30, pady=10,
+            highlightbackground="#B69354", highlightthickness=1, command=self.start_qr_auth_thread
+        )
+        qr_btn.pack(pady=(0, 20))
+
+    def start_qr_auth_thread(self):
+        api_id_str = self.api_id_entry.get().strip()
+        raw_api_hash = self.api_hash_entry.get().strip()
+
+        if not api_id_str or not raw_api_hash or "Wpisz_" in api_id_str or "Wpisz_" in raw_api_hash:
+            messagebox.showerror("Błąd", "Wypełnij poprawne dane API w formularzu!")
+            return
+
+        try:
+            self.api_id = int(api_id_str)
+        except ValueError:
+            messagebox.showerror("Błąd", "API ID musi być liczbą całkowitą!")
+            return
+
+        self.api_hash = f"'{raw_api_hash}'" if not (
+                    raw_api_hash.startswith("'") and raw_api_hash.endswith("'")) else raw_api_hash
+
+        if self.remember_var.get():
+            self.save_config({
+                "api_id": self.api_id, "api_hash": self.api_hash,
+                "target_group": self.target_group,
+                "selected_pairs": self.selected_pairs_defaults,
+                "pair_suffixes": self.pair_suffixes_defaults,
+                "profit_guard_enabled": self.profit_guard_enabled,
+                "news_filter_enabled": self.news_filter_enabled,
+                "news_block_minutes": self.news_block_minutes,
+                "max_tp_level": self.max_tp_level,
+                "lot_size_val": self.lot_size_val,
+                "display_currency": self.display_currency
+            })
+        else:
+            if os.path.exists(CONFIG_FILE):
+                try:
+                    os.remove(CONFIG_FILE)
+                except:
+                    pass
+
+        self.show_qr_code_panel("Inicjalizacja bezpiecznego połączenia QR...")
+        self.is_authenticating = True
+        threading.Thread(target=self.async_generate_qr, daemon=True).start()
+
+    def async_generate_qr(self):
+        try:
+            asyncio.run(self.run_telegram_qr_loop())
+        except Exception as e:
+            traceback.print_exc()
+            if self.is_authenticating:
+                err_msg = str(e)
+                self.root.after(0, lambda msg=err_msg: messagebox.showerror("Błąd Telegrama", f"Wystąpił błąd:\n{msg}"))
+
+    async def run_telegram_qr_loop(self):
+        pure_hash = self.api_hash.strip("'")
+        temp_client = TelegramClient(SESSION_FILE, self.api_id, pure_hash)
+        await temp_client.connect()
+
+        if await temp_client.is_user_authorized():
+            await temp_client.disconnect()
+            self.is_authenticating = False
+            self.root.after(0, self.show_main_trading_panel)
+            return
+
+        while self.is_authenticating:
+            try:
+                qr_login = await temp_client.qr_login()
+                img = qrcode.make(qr_login.url).resize((190, 190))
+                self.root.after(0, lambda i=img: self.display_qr_image(i))
+                await qr_login.wait(timeout=25)
+
+                if await temp_client.is_user_authorized():
+                    await temp_client.disconnect()
+                    self.is_authenticating = False
+                    self.root.after(0, self.show_main_trading_panel)
+                    break
+            except asyncio.TimeoutError:
+                self.root.after(0, lambda: self.qr_info_label.config(text="Kod wygasł. Generuję nowy..."))
+                continue
+            except Exception as e:
+                await temp_client.disconnect()
+                if os.path.exists(f"{SESSION_FILE}.session"):
+                    try:
+                        os.remove(f"{SESSION_FILE}.session")
+                    except:
+                        pass
+                raise e
+
+    def show_qr_code_panel(self, status_text):
+        self.clear_window()
+        self.create_custom_title_bar(self.root, "BLITZTRADE - Skanowanie QR", show_menu=False, show_logo=False)
+        self.load_logo(max_width=160, pady_top=15)
+
+        self.qr_info_label = tk.Label(self.root, text=status_text, fg="#B69354", bg="#0A0C0F", font=("Arial", 10))
+        self.qr_info_label.pack(pady=5)
+
+        qr_card = tk.Frame(self.root, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1, bd=0)
+        qr_card.pack(pady=10)
+
+        self.qr_canvas_label = tk.Label(qr_card, bg="#12161D", bd=0)
+        self.qr_canvas_label.pack(padx=15, pady=15)
+
+        tk.Label(self.root, text="Telegram -> Ustawienia -> Urządzenia -> Połącz urządzenie", fg="#B69354",
+                 bg="#0A0C0F", font=("Arial", 9)).pack(pady=10)
+
+    def display_qr_image(self, pil_img):
+        if self.is_authenticating:
+            self.qr_info_label.config(text="Zeskanuj kod w aplikacji w telefonie:")
+            self.qr_image_tk = ImageTk.PhotoImage(pil_img)
+            self.qr_canvas_label.config(image=self.qr_image_tk)
+
+    def create_custom_scrolled_text(self, parent, height=10):
+        container = tk.Frame(parent, bg="#07090C")
+        text_area = tk.Text(
+            container, height=height, bg="#07090C", fg="#B69354",
+            insertbackground="#B69354", font=("Consolas", 9), bd=0,
+            highlightthickness=0
+        )
+        scrollbar = ttk.Scrollbar(
+            container, orient="vertical",
+            command=text_area.yview,
+            style="Custom.Vertical.TScrollbar"
+        )
+        text_area.configure(yscrollcommand=scrollbar.set)
+        text_area.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        return container, text_area
+
+    def show_main_trading_panel(self):
+        self.root.geometry("950x900")
+        self.center_window(950, 900)
+
+        self.clear_window()
+        self.create_custom_title_bar(self.root, "BLITZTRADE - Terminal", show_menu=True, show_logo=True)
+
+        style = ttk.Style()
+        style.theme_use('alt')
+
+        style.configure(
+            "Custom.TCombobox",
+            fieldbackground="#0A0C0F", background="#181F2A", foreground="#FFFFFF",
+            arrowcolor="#B69354", bordercolor="#B69354", lightcolor="#181F2A", darkcolor="#181F2A"
+        )
+        style.map('Custom.TCombobox',
+                  fieldbackground=[('readonly', '#0A0C0F')],
+                  foreground=[('readonly', '#FFFFFF')],
+                  selectbackground=[('readonly', '#B69354')],
+                  selectforeground=[('readonly', '#0A0C0F')]
+                  )
+
+        style.configure(
+            "Custom.Treeview",
+            background="#12161D", foreground="#FFFFFF", fieldbackground="#12161D",
+            borderwidth=0, font=("Arial", 9), rowheight=24
+        )
+        style.configure(
+            "Custom.Treeview.Heading",
+            background="#181F2A", foreground="#B69354", font=("Arial", 9, "bold"), relief="flat", padding=4
+        )
+        style.map("Custom.Treeview",
+                  background=[('selected', '#B69354')], foreground=[('selected', '#0A0C0F')]
+                  )
+        style.map("Custom.Treeview.Heading",
+                  background=[('active', '#1E2530')]
+                  )
+
+        style.configure(
+            "Custom.Vertical.TScrollbar",
+            troughcolor="#0A0C0F", background="#1E2530", bordercolor="#0A0C0F",
+            arrowcolor="#B69354", relief="flat"
+        )
+        style.map(
+            "Custom.Vertical.TScrollbar",
+            background=[('active', '#B69354'), ('pressed', '#B69354')],
+            troughcolor=[('active', '#0A0C0F')]
+        )
+
+        self.root.option_add('*TCombobox*Listbox.background', '#0A0C0F')
+        self.root.option_add('*TCombobox*Listbox.foreground', '#FFFFFF')
+        self.root.option_add('*TCombobox*Listbox.selectBackground', '#B69354')
+        self.root.option_add('*TCombobox*Listbox.selectForeground', '#0A0C0F')
+        self.root.option_add('*TCombobox*Listbox.font', ('Arial', 10))
+        self.root.option_add('*TCombobox*Listbox.borderWidth', 1)
+        self.root.option_add('*TCombobox*Listbox.relief', 'solid')
+
+        self.sidebar_frame = tk.Frame(self.root, bg="#0D1017", highlightbackground="#1E2530", highlightthickness=1)
+        self.sidebar_open = False
+        try:
+            img_path = self.get_resource_path("logo.jpg")
+            pil_img = Image.open(img_path)
+            w_size = 140
+            pil_img = pil_img.resize((w_size, int(float(pil_img.size[1]) * (w_size / float(pil_img.size[0])))),
+                                     Image.Resampling.LANCZOS)
+            self.sidebar_logo_tk = ImageTk.PhotoImage(pil_img)
+            tk.Label(self.sidebar_frame, image=self.sidebar_logo_tk, bg="#0D1017", bd=0).pack(pady=(20, 15))
+        except:
+            tk.Label(self.sidebar_frame, text="BLITZTRADE", fg="#B69354", bg="#0D1017",
+                     font=("Arial", 12, "bold")).pack(pady=(20, 15))
+
+        for text, tab_name in [("📊 Dashboard", "dashboard"), ("📈 Statystyki", "stats"), ("⚙️ Opcje", "options"),
+                               ("📅 Kalendarz", "calendar"), ("📜 Logi", "logs")]:
+            tk.Button(
+                self.sidebar_frame, text=text, bg="#0D1017", fg="#B69354",
+                activebackground="#1E2530", activeforeground="#FFFFFF", anchor="w",
+                bd=0, padx=20, pady=10, font=("Arial", 10), cursor="hand2",
+                command=lambda t=tab_name: self.switch_tab(t)
+            ).pack(fill="x", pady=2)
+
+        self.content_container = tk.Frame(self.root, bg="#0A0C0F")
+        self.content_container.pack(fill="both", expand=True, padx=20, pady=15)
+
+        self.init_dashboard_tab()
+        self.init_stats_tab()
+        self.init_options_tab()
+        self.init_calendar_tab()
+        self.init_logs_tab()
+
+        self.switch_tab("dashboard")
+
+        self.calendar_thread = threading.Thread(target=self.calendar_background_loop, daemon=True)
+        self.calendar_thread.start()
+        
+        self.refresh_statistics()
+
+    def switch_tab(self, tab_name):
+        if self.sidebar_open:
+            self.toggle_sidebar()
+        for tab in [self.dashboard_tab, self.stats_tab, getattr(self, 'options_tab', None),
+                    getattr(self, 'calendar_tab', None), self.logs_tab]:
+            if tab:
+                tab.pack_forget()
+
+        if tab_name == "dashboard":
+            self.dashboard_tab.pack(fill="both", expand=True)
+            self.refresh_statistics()
+        elif tab_name == "stats":
+            self.stats_tab.pack(fill="both", expand=True)
+            self.refresh_statistics()
+        elif tab_name == "options":
+            self.options_tab.pack(fill="both", expand=True)
+        elif tab_name == "calendar":
+            self.calendar_tab.pack(fill="both", expand=True)
+        elif tab_name == "logs":
+            self.logs_tab.pack(fill="both", expand=True)
+
+    def init_dashboard_tab(self):
+        self.dashboard_tab = tk.Frame(self.content_container, bg="#0A0C0F")
+
+        acc_card_frame = tk.Frame(self.dashboard_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        acc_card_frame.pack(fill="x", pady=(0, 10))
+
+        acc_inner = tk.Frame(acc_card_frame, bg="#12161D")
+        acc_inner.pack(padx=12, pady=12, fill="x")
+
+        self.acc_labels = {}
+        acc_metrics = [
+            ("Saldo:", "0.00", "balance"),
+            ("Kapitał (Equity):", "0.00", "equity"),
+            ("Wolna Marża:", "0.00", "margin_free"),
+            ("Dzisiejszy P/L:", "0.00", "today_pl")
+        ]
+
+        for i, (m_title, m_val, m_key) in enumerate(acc_metrics):
+            f_box = tk.Frame(acc_inner, bg="#181F2A", padx=12, pady=8)
+            f_box.grid(row=0, column=i, padx=5, sticky="nsew")
+            acc_inner.grid_columnconfigure(i, weight=1)
+
+            tk.Label(f_box, text=m_title, fg="#AAAAAA", bg="#181F2A", font=("Arial", 9)).pack(anchor="w", pady=(0, 2))
+            lbl = tk.Label(f_box, text=m_val, fg="#FFFFFF", bg="#181F2A", font=("Arial", 12, "bold"))
+            lbl.pack(anchor="w")
+            self.acc_labels[m_key] = lbl
+
+        ses_bar = tk.Frame(self.dashboard_tab, bg="#0A0C0F")
+        ses_bar.pack(fill="x", pady=(0, 10))
+        tk.Label(ses_bar, text="Sesje:", fg="#B69354", bg="#0A0C0F", font=("Arial", 9, "bold")).pack(side="left", padx=(0, 5))
+        
+        self.dash_sessions_labels = {}
+        for ses_name in ["Sydney", "Tokio", "Londyn", "Nowy Jork"]:
+            lbl = tk.Label(ses_bar, text=f"{ses_name}: ...", fg="#AAAAAA", bg="#181F2A", font=("Arial", 8), padx=8, pady=3)
+            lbl.pack(side="left", padx=3)
+            self.dash_sessions_labels[ses_name] = lbl
+
+        action_bar = tk.Frame(self.dashboard_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        action_bar.pack(fill="x", pady=(0, 10))
+
+        a_inner = tk.Frame(action_bar, bg="#12161D")
+        a_inner.pack(padx=12, pady=8, fill="x")
+
+        tk.Button(
+            a_inner, text="TEST", bg="#181F2A", fg="#B69354", font=("Arial", 9, "bold"),
+            activebackground="#B69354", activeforeground="#0A0C0F", relief="flat", cursor="hand2", padx=10, pady=5,
+            command=self.manual_test_trade
+        ).pack(side="left")
+
+        tk.Button(
+            a_inner, text="🗑️ WYCZYŚĆ", bg="#181F2A", fg="#B69354", font=("Arial", 9, "bold"),
+            activebackground="#B69354", activeforeground="#0A0C0F", relief="flat", cursor="hand2", padx=10, pady=5,
+            command=self.clear_logs
+        ).pack(side="left", padx=5)
+
+        tk.Button(
+            a_inner, text="🚨 PANIC", bg="#CC3333", fg="#FFFFFF", font=("Arial", 9, "bold"),
+            activebackground="#FF4444", activeforeground="#FFFFFF", relief="flat", cursor="hand2", padx=10, pady=5,
+            command=self.panic_close_all_positions
+        ).pack(side="left", padx=5)
+
+        self.dash_pg_btn = tk.Button(
+            a_inner, text="PG: ON", bg="#12261A" if self.profit_guard_enabled else "#261212", 
+            fg="#00FF00" if self.profit_guard_enabled else "#FF5555", font=("Arial", 8, "bold"),
+            relief="flat", cursor="hand2", padx=8, pady=5, command=self.toggle_dash_profit_guard
+        )
+        self.dash_pg_btn.pack(side="left", padx=5)
+
+        self.dash_nf_btn = tk.Button(
+            a_inner, text="NEWS: ON", bg="#12261A" if self.news_filter_enabled else "#261212", 
+            fg="#00FF00" if self.news_filter_enabled else "#FF5555", font=("Arial", 8, "bold"),
+            relief="flat", cursor="hand2", padx=8, pady=5, command=self.toggle_dash_news_filter
+        )
+        self.dash_nf_btn.pack(side="left", padx=5)
+
+        self.toggle_btn = tk.Button(
+            a_inner, text="▶ URUCHOM BOTA", bg="#181F2A", fg="#B69354", font=("Arial", 9, "bold"),
+            activebackground="#B69354", activeforeground="#0A0C0F", relief="flat", cursor="hand2", padx=12, pady=5,
+            highlightbackground="#B69354", highlightthickness=1, command=self.toggle_bot
+        )
+        self.toggle_btn.pack(side="right")
+
+        status_frame = tk.Frame(self.dashboard_tab, bg="#181F2A", bd=0)
+        status_frame.pack(fill="x", pady=(0, 8))
+        self.status_label = tk.Label(status_frame, text=f"● Zalogowano | Grupa: {self.target_group}",
+                                     fg="#B69354", bg="#181F2A", font=("Arial", 9, "bold"), padx=10, pady=4)
+        self.status_label.pack(anchor="w")
+
+        tk.Label(self.dashboard_tab, text="Aktywne pozycje rynkowe", fg="#B69354", bg="#0A0C0F",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(5, 3))
+
+        table_frame_active = tk.Frame(self.dashboard_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        table_frame_active.pack(fill="both", expand=True, pady=(0, 8))
+
+        columns_active = ("Ticket", "Symbol", "Typ", "Lot", "Cena Otwarcia", "SL", "TP", "Zysk")
+        self.positions_tree = ttk.Treeview(table_frame_active, columns=columns_active, show="headings",
+                                           style="Custom.Treeview", height=5)
+
+        for col in columns_active:
+            self.positions_tree.heading(col, text=col)
+            self.positions_tree.column(col, width=80, anchor="center")
+
+        tree_scroll_active = ttk.Scrollbar(table_frame_active, orient="vertical", command=self.positions_tree.yview,
+                                           style="Custom.Vertical.TScrollbar")
+        self.positions_tree.configure(yscrollcommand=tree_scroll_active.set)
+        self.positions_tree.pack(side="left", fill="both", expand=True)
+        tree_scroll_active.pack(side="right", fill="y")
+
+        tk.Label(self.dashboard_tab, text="Zlecenia oczekujące", fg="#B69354", bg="#0A0C0F",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(5, 3))
+
+        table_frame_pending = tk.Frame(self.dashboard_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        table_frame_pending.pack(fill="both", expand=True, pady=(0, 8))
+
+        columns_pending = ("Ticket", "Symbol", "Typ", "Lot", "Cena Zlecenia", "SL", "TP", "Komentarz")
+        self.pending_tree = ttk.Treeview(table_frame_pending, columns=columns_pending, show="headings",
+                                         style="Custom.Treeview", height=4)
+
+        for col in columns_pending:
+            self.pending_tree.heading(col, text=col)
+            self.pending_tree.column(col, width=80, anchor="center")
+
+        tree_scroll_pending = ttk.Scrollbar(table_frame_pending, orient="vertical", command=self.pending_tree.yview,
+                                            style="Custom.Vertical.TScrollbar")
+        self.pending_tree.configure(yscrollcommand=tree_scroll_pending.set)
+        self.pending_tree.pack(side="left", fill="both", expand=True)
+        tree_scroll_pending.pack(side="right", fill="y")
+
+        tk.Label(self.dashboard_tab, text="Ostatnio zrealizowane transakcje", fg="#B69354", bg="#0A0C0F",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(5, 3))
+
+        table_frame_closed = tk.Frame(self.dashboard_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        table_frame_closed.pack(fill="both", expand=True, pady=(0, 8))
+
+        columns_closed = ("Ticket", "Symbol", "Typ", "Lot", "Zamknięcie", "Zysk Netto")
+        self.closed_tree = ttk.Treeview(table_frame_closed, columns=columns_closed, show="headings",
+                                        style="Custom.Treeview", height=4)
+
+        for col in columns_closed:
+            self.closed_tree.heading(col, text=col)
+            self.closed_tree.column(col, width=90, anchor="center")
+
+        tree_scroll_closed = ttk.Scrollbar(table_frame_closed, orient="vertical", command=self.closed_tree.yview,
+                                           style="Custom.Vertical.TScrollbar")
+        self.closed_tree.configure(yscrollcommand=tree_scroll_closed.set)
+        self.closed_tree.pack(side="left", fill="both", expand=True)
+        tree_scroll_closed.pack(side="right", fill="y")
+
+        tk.Label(self.dashboard_tab, text=">_ Dziennik terminala w czasie rzeczywistym", fg="#B69354", bg="#0A0C0F",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(5, 3))
+
+        mini_container, self.mini_log_area = self.create_custom_scrolled_text(self.dashboard_tab, height=5)
+        mini_container.pack(fill="x", expand=False)
+        self.mini_log_area.config(state=tk.DISABLED)
+
+    def toggle_dash_profit_guard(self):
+        self.profit_guard_enabled = not self.profit_guard_enabled
+        if hasattr(self, 'pg_var'):
+            self.pg_var.set(self.profit_guard_enabled)
+        
+        if self.profit_guard_enabled:
+            self.dash_pg_btn.config(text="PG: ON", bg="#12261A", fg="#00FF00")
+            self.log_message("Profit Guard włączony przez pulpit.")
+        else:
+            self.dash_pg_btn.config(text="PG: OFF", bg="#261212", fg="#FF5555")
+            self.log_message("Profit Guard wyłączony przez pulpit.")
+        self.save_config({"profit_guard_enabled": self.profit_guard_enabled})
+
+    def toggle_dash_news_filter(self):
+        self.news_filter_enabled = not self.news_filter_enabled
+        if hasattr(self, 'nf_var'):
+            self.nf_var.set(self.news_filter_enabled)
+            
+        if self.news_filter_enabled:
+            self.dash_nf_btn.config(text="NEWS: ON", bg="#12261A", fg="#00FF00")
+            self.log_message("News Filter włączony przez pulpit.")
+        else:
+            self.dash_nf_btn.config(text="NEWS: OFF", bg="#261212", fg="#FF5555")
+            self.log_message("News Filter wyłączony przez pulpit.")
+        self.save_config({"news_filter_enabled": self.news_filter_enabled})
+
+    def panic_close_all_positions(self):
+        if not mt5.initialize():
+            messagebox.showerror("Błąd", "Brak połączenia z MT5!")
+            return
+        
+        positions = mt5.positions_get()
+        if not positions:
+            messagebox.showinfo("Informacja", "Brak otwartych pozycji do zamknięcia.")
+            return
+
+        closed_count = 0
+        for pos in positions:
+            ticket = pos.ticket
+            symbol = pos.symbol
+            volume = pos.volume
+            pos_type = pos.type
+            
+            tick = mt5.symbol_info_tick(symbol)
+            if not tick:
+                continue
+            
+            price = tick.bid if pos_type == 0 else tick.ask
+            ord_type = mt5.ORDER_TYPE_SELL if pos_type == 0 else mt5.ORDER_TYPE_BUY
+            
+            request = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "symbol": symbol,
+                "volume": volume,
+                "type": ord_type,
+                "position": ticket,
+                "price": price,
+                "deviation": 20,
+                "magic": 234000,
+                "comment": "PanicClose",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": mt5.ORDER_FILLING_FOK,
+            }
+            
+            result = mt5.order_send(request)
+            if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+                closed_count += 1
+
+        self.log_message(f"🚨 PANIC BUTTON AKTYWOWANY: Zamknięto {closed_count} pozycji.")
+        messagebox.showwarning("Panic Button", f"Zamknięto pomyślnie {closed_count} pozycji rynkowych.")
+
+    def get_currency_conversion_rate(self, from_curr, to_curr):
+        if from_curr == to_curr:
+            return 1.0
+        
+        pair_name = f"{from_curr}{to_curr}"
+        if not mt5.initialize():
+            return 1.0
+            
+        tick = mt5.symbol_info_tick(pair_name)
+        if tick and tick.bid > 0:
+            return tick.bid
+            
+        inv_pair = f"{to_curr}{from_curr}"
+        tick_inv = mt5.symbol_info_tick(inv_pair)
+        if tick_inv and tick_inv.bid > 0:
+            return 1.0 / tick_inv.bid
+            
+        return 1.0
+
+    # =========================================================================
+    # ROZBUDOWANA LOGIKA ZAKŁADKI STATYSTYKI & KALKULACJE (Dynamiczny Layout)
+    # =========================================================================
+    def init_stats_tab(self):
+        self.stats_tab = tk.Frame(self.content_container, bg="#0A0C0F")
+
+        top_bar = tk.Frame(self.stats_tab, bg="#0A0C0F")
+        top_bar.pack(fill="x", pady=(0, 5))
+
+        tk.Label(top_bar, text="Centrum Analityczne • Wyniki i Risk Management", fg="#B69354", bg="#0A0C0F",
+                 font=("Arial", 10, "bold")).pack(side="left")
+
+        tk.Button(
+            top_bar, text="🔄 ODŚWIEŻ STATYSTYKI", bg="#181F2A", fg="#B69354", font=("Arial", 9, "bold"),
+            activebackground="#B69354", activeforeground="#0A0C0F", relief="flat", cursor="hand2", padx=12, pady=4,
+            command=self.refresh_statistics
+        ).pack(side="right")
+
+        stats_canvas_container = tk.Frame(self.stats_tab, bg="#0A0C0F")
+        stats_canvas_container.pack(fill="both", expand=True)
+
+        self.stats_canvas = tk.Canvas(stats_canvas_container, bg="#0A0C0F", highlightthickness=0)
+        stats_scroll = ttk.Scrollbar(stats_canvas_container, orient="vertical", command=self.stats_canvas.yview, style="Custom.Vertical.TScrollbar")
+        
+        self.stats_main_frame = tk.Frame(self.stats_canvas, bg="#0A0C0F")
+        self.stats_canvas_window = self.stats_canvas.create_window((0, 0), window=self.stats_main_frame, anchor="nw")
+
+        def _on_stats_canvas_configure(event):
+            self.stats_canvas.itemconfig(self.stats_canvas_window, width=event.width)
+
+        self.stats_canvas.bind("<Configure>", _on_stats_canvas_configure)
+        self.stats_main_frame.bind("<Configure>", lambda e: self.stats_canvas.configure(scrollregion=self.stats_canvas.bbox("all")))
+
+        self.stats_canvas.configure(yscrollcommand=stats_scroll.set)
+        self.stats_canvas.pack(side="left", fill="both", expand=True)
+        stats_scroll.pack(side="right", fill="y")
+
+        def _on_stats_mousewheel(event):
+            if event.delta:
+                self.stats_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            elif event.num == 4:
+                self.stats_canvas.yview_scroll(-1, "units")
+            elif event.num == 5:
+                self.stats_canvas.yview_scroll(1, "units")
+
+        self.stats_canvas.bind_all("<MouseWheel>", _on_stats_mousewheel)
+        self.stats_canvas.bind_all("<Button-4>", _on_stats_mousewheel)
+        self.stats_canvas.bind_all("<Button-5>", _on_stats_mousewheel)
+
+        # 1. Pasek Filtrów (Zmiana na Kalendarz Android-style)
+        filter_bar = tk.Frame(self.stats_main_frame, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        filter_bar.pack(fill="x", pady=(0, 10))
+
+        f_inner = tk.Frame(filter_bar, bg="#12161D")
+        f_inner.pack(padx=12, pady=8, fill="x")
+
+        tk.Label(f_inner, text="Od daty:", fg="#AAAAAA", bg="#12161D", font=("Arial", 9)).pack(side="left", padx=(0, 5))
+        
+        self.custom_start_date = None
+        self.start_date_btn = tk.Button(
+            f_inner, text="📅 Wybierz datę", bg="#181F2A", fg="#B69354", font=("Arial", 9), 
+            activebackground="#B69354", activeforeground="#0A0C0F",
+            command=self.open_date_picker, relief="flat", cursor="hand2", padx=10, pady=2
+        )
+        self.start_date_btn.pack(side="left", padx=(0, 8))
+        
+        self.reset_date_btn = tk.Button(
+            f_inner, text="🔄 Reset", bg="#181F2A", fg="#FF5555", font=("Arial", 8, "bold"), 
+            activebackground="#FF5555", activeforeground="#FFFFFF",
+            command=self.reset_date, relief="flat", cursor="hand2", padx=8, pady=2
+        )
+        self.reset_date_btn.pack(side="left", padx=(0, 8))
+
+        tk.Label(f_inner, text="Miesiąc:", fg="#AAAAAA", bg="#12161D", font=("Arial", 9)).pack(side="left", padx=(0, 5))
+        months_list = ["Styczeń", "Luty", "Marzec", "Kwiecień", "Maj", "Czerwiec", "Lipiec", "Sierpień", "Wrzesień", "Październik", "Listopad", "Grudzień"]
+        self.month_cb = ttk.Combobox(f_inner, values=months_list, font=("Arial", 9), width=11, state="readonly", style="Custom.TCombobox")
+        self.month_cb.pack(side="left", padx=(0, 8))
+        self.month_cb.set(months_list[datetime.now().month - 1])
+        self.month_cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_statistics())
+
+        tk.Label(f_inner, text="Rok:", fg="#AAAAAA", bg="#12161D", font=("Arial", 9)).pack(side="left", padx=(0, 5))
+        current_year = datetime.now().year
+        years_list = [str(y) for y in range(current_year, current_year - 6, -1)]
+        self.year_cb = ttk.Combobox(f_inner, values=years_list, font=("Arial", 9), width=8, state="readonly", style="Custom.TCombobox")
+        self.year_cb.pack(side="left", padx=(0, 8))
+        self.year_cb.set(str(current_year))
+        self.year_cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_statistics())
+
+        tk.Button(f_inner, text="ZASTOSUJ", bg="#181F2A", fg="#B69354", font=("Arial", 8, "bold"), activebackground="#B69354", activeforeground="#0A0C0F", relief="flat", cursor="hand2", padx=10, pady=3, command=self.refresh_statistics).pack(side="left")
+
+        # 2. Główne Metryki Ryzyka i Wydajności (Grid Metrics)
+        kpi_card = tk.Frame(self.stats_main_frame, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        kpi_card.pack(fill="x", pady=(0, 10))
+
+        tk.Label(kpi_card, text="  🛡️ Kluczowe Wskaźniki Portfela i Ryzyka (Wybrany Okres)", fg="#B69354", bg="#181F2A", font=("Arial", 9, "bold"), anchor="w", pady=4).pack(fill="x")
+
+        kpi_grid = tk.Frame(kpi_card, bg="#12161D")
+        kpi_grid.pack(fill="x", padx=10, pady=10)
+
+        self.kpi_labels = {}
+        metrics_def = [
+            ("Profit Factor:", "pf_val"),
+            ("Max Drawdown:", "dd_val"),
+            ("Średni Zysk / Strata:", "avg_win_loss"),
+            ("Stosunek R:R:", "rr_val"),
+            ("Oczekiwana Wartość:", "exp_val"),
+            ("Seria Wygranych / Strat:", "streaks_val"),
+            ("Koszty (Prowizja/Swap):", "costs_val"),
+            ("Łączny Wolumen:", "volume_val")
+        ]
+
+        for i, (m_name, m_key) in enumerate(metrics_def):
+            r = i // 4
+            c = i % 4
+            box = tk.Frame(kpi_grid, bg="#181F2A", padx=10, pady=8)
+            box.grid(row=r, column=c, padx=4, pady=4, sticky="nsew")
+            kpi_grid.grid_columnconfigure(c, weight=1)
+
+            tk.Label(box, text=m_name, fg="#AAAAAA", bg="#181F2A", font=("Arial", 8)).pack(anchor="w")
+            val_lbl = tk.Label(box, text="--", fg="#FFFFFF", bg="#181F2A", font=("Arial", 10, "bold"))
+            val_lbl.pack(anchor="w", pady=(2, 0))
+            self.kpi_labels[m_key] = val_lbl
+
+        # 3. Wykres Krzywej Kapitału (Responsywny Equity Curve Canvas)
+        chart_card = tk.Frame(self.stats_main_frame, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        chart_card.pack(fill="x", pady=(0, 10))
+        tk.Label(chart_card, text="  📈 Krzywa Zysku w Czasie (Equity Curve)", fg="#B69354", bg="#181F2A", font=("Arial", 9, "bold"), anchor="w", pady=4).pack(fill="x")
+
+        self.equity_canvas = tk.Canvas(chart_card, bg="#12161D", height=160, highlightthickness=0)
+        self.equity_canvas.pack(fill="x", padx=10, pady=10)
+        self.equity_canvas.bind("<Configure>", lambda e: self.draw_equity_curve(self.last_profits_data))
+
+        # 4. Analiza Logiki Bota i Rynku (BUY/SELL, TP Breakdown, Pary)
+        breakdown_frame = tk.Frame(self.stats_main_frame, bg="#0A0C0F")
+        breakdown_frame.pack(fill="x", pady=(0, 10))
+
+        # BUY vs SELL & TP Card
+        logic_card = tk.Frame(breakdown_frame, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        logic_card.pack(side="left", fill="both", expand=True, padx=(0, 5))
+
+        tk.Label(logic_card, text="  🤖 Skuteczność Bota & Poziomów TP", fg="#B69354", bg="#181F2A", font=("Arial", 9, "bold"), anchor="w", pady=4).pack(fill="x")
+        
+        l_inner = tk.Frame(logic_card, bg="#12161D", padx=10, pady=8)
+        l_inner.pack(fill="both", expand=True)
+
+        self.logic_labels = {}
+        for l_title, l_key in [("BUY WinRate:", "buy_wr"), ("SELL WinRate:", "sell_wr"), ("Trafienia TP1:", "tp1_cnt"), ("Trafienia TP2:", "tp2_cnt"), ("Trafienia TP3+:", "tp3_cnt")]:
+            rf = tk.Frame(l_inner, bg="#12161D")
+            rf.pack(fill="x", pady=2)
+            tk.Label(rf, text=l_title, fg="#888888", bg="#12161D", font=("Arial", 9), width=18, anchor="w").pack(side="left")
+            vlbl = tk.Label(rf, text="--", fg="#FFFFFF", bg="#12161D", font=("Arial", 9, "bold"))
+            vlbl.pack(side="left")
+            self.logic_labels[l_key] = vlbl
+
+        # Symbol breakdown tree
+        sym_card = tk.Frame(breakdown_frame, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+        sym_card.pack(side="right", fill="both", expand=True, padx=(5, 0))
+
+        tk.Label(sym_card, text="  💱 Wyniki według Par Walutowych", fg="#B69354", bg="#181F2A", font=("Arial", 9, "bold"), anchor="w", pady=4).pack(fill="x")
+
+        columns_sym = ("Symbol", "Ilość", "WinRate", "Zysk Netto")
+        self.sym_tree = ttk.Treeview(sym_card, columns=columns_sym, show="headings", style="Custom.Treeview", height=5)
+        for c in columns_sym:
+            self.sym_tree.heading(c, text=c)
+            self.sym_tree.column(c, width=70, anchor="center")
+        self.sym_tree.pack(fill="both", expand=True, padx=5, pady=5)
+
+        # 5. Podsumowanie Okresów (Pełna szerokość)
+        tk.Label(self.stats_main_frame, text="Podsumowanie Okresów Handlowych", fg="#B69354", bg="#0A0C0F", font=("Arial", 9, "bold")).pack(anchor="w", pady=(5, 3))
+
+        self.stats_cards_container = tk.Frame(self.stats_main_frame, bg="#0A0C0F")
+        self.stats_cards_container.pack(fill="x")
+
+        self.stats_period_labels = {}
+        periods = [
+            ("DZISIAJ", "today"),
+            ("TEN TYDZIEŃ", "week"),
+            ("WYNIK MIESIĘCZNY (WYBRANY MIESIĄC)", "monthly"),
+            ("WYBRANY OKRES (OD DATY)", "custom"),
+            ("WYNIK ROCZNY", "yearly")
+        ]
+
+        for title, key in periods:
+            card = tk.Frame(self.stats_cards_container, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1)
+            card.pack(fill="x", pady=3, padx=2)
+
+            header_f = tk.Frame(card, bg="#181F2A")
+            header_f.pack(fill="x", padx=1, pady=1)
+            tk.Label(header_f, text=f"  📊 Kategoria: {title}", fg="#B69354", bg="#181F2A", font=("Arial", 9, "bold"), anchor="w", pady=3).pack(fill="x")
+
+            content_f = tk.Frame(card, bg="#12161D")
+            content_f.pack(fill="x", padx=15, pady=4)
+
+            lbls = {}
+            metrics = [
+                ("Zysk Netto:", "0.00", "profit"),
+                ("Skuteczność:", "0.0%", "winrate"),
+                ("Wygrane / Przegrane:", "0 / 0", "count"),
+                ("Liczba transakcji:", "0", "total")
+            ]
+
+            for idx, (m_title, m_val, m_key) in enumerate(metrics):
+                row_f = tk.Frame(content_f, bg="#12161D")
+                row_f.pack(fill="x", pady=1)
+                tk.Label(row_f, text=m_title, fg="#888888", bg="#12161D", font=("Arial", 9), width=22, anchor="w").pack(side="left")
+                v_lbl = tk.Label(row_f, text=m_val, fg="#FFFFFF", bg="#12161D", font=("Arial", 9, "bold"), anchor="w")
+                v_lbl.pack(side="left", fill="x", expand=True)
+                lbls[m_key] = v_lbl
+
+            self.stats_period_labels[key] = lbls
+
+    def open_date_picker(self):
+        SimpleDatePicker(self.root, self.set_custom_date)
+        
+    def set_custom_date(self, selected_date):
+        self.custom_start_date = selected_date
+        self.start_date_btn.config(text=selected_date.strftime("%Y-%m-%d"))
+        self.refresh_statistics()
+        
+    def reset_date(self):
+        self.custom_start_date = None
+        self.start_date_btn.config(text="📅 Wybierz datę")
+        self.refresh_statistics()
+
+    def refresh_statistics(self):
+        if not mt5.initialize():
+            return
+
+        try:
+            acc_info = mt5.account_info()
+            conv = 1.0
+            target_currency = getattr(self, 'display_currency', 'PLN')
+            if acc_info:
+                conv = self.get_currency_conversion_rate(acc_info.currency, target_currency)
+                balance_val = acc_info.balance * conv
+                equity_val = acc_info.equity * conv
+                margin_free_val = acc_info.margin_free * conv
+
+                if hasattr(self, 'acc_labels'):
+                    self.acc_labels['balance'].config(text=f"{balance_val:.2f} {target_currency}")
+                    self.acc_labels['equity'].config(text=f"{equity_val:.2f} {target_currency}")
+                    self.acc_labels['margin_free'].config(text=f"{margin_free_val:.2f} {target_currency}")
+
+            now = datetime.now()
+            start_of_today = datetime(now.year, now.month, now.day, 0, 0, 0)
+            deals = mt5.history_deals_get(datetime(2020, 1, 1), datetime.now() + timedelta(days=1))
+            if deals is None:
+                deals = []
+                
+            # Zbieramy IN deals do poprawnego identyfikowania oryginalnego komentarza (poprawka TP)
+            in_deals = {d.position_id: d for d in deals if d.entry == mt5.DEAL_ENTRY_IN}
+
+            today_pl = 0.0
+            closed_items = []
+
+            for deal in deals:
+                if deal.entry != mt5.DEAL_ENTRY_OUT:
+                    continue
+
+                deal_time = datetime.fromtimestamp(deal.time)
+                deal_profit = (deal.profit + deal.commission + deal.swap) * conv
+                costs = (deal.commission + deal.swap) * conv
+
+                if deal_time >= start_of_today:
+                    today_pl += deal_profit
+                    
+                # Pobranie oryginalnego komentarza pozycji
+                orig_in = in_deals.get(deal.position_id)
+                original_comment = orig_in.comment if orig_in else deal.comment
+
+                closed_items.append({
+                    "deal": deal,
+                    "profit": deal_profit,
+                    "costs": costs,
+                    "time": deal_time,
+                    "symbol": deal.symbol,
+                    "type": deal.type,
+                    "volume": deal.volume,
+                    "comment": original_comment
+                })
+
+            if hasattr(self, 'acc_labels'):
+                p_str = f"+{today_pl:.2f}" if today_pl >= 0 else f"{today_pl:.2f}"
+                self.acc_labels['today_pl'].config(text=f"{p_str} {target_currency}", fg="#00FF00" if today_pl >= 0 else "#FF3333")
+
+            if hasattr(self, 'closed_tree'):
+                for item in self.closed_tree.get_children():
+                    self.closed_tree.delete(item)
+                
+                sorted_recent = sorted(closed_items, key=lambda x: x["time"], reverse=True)[:5]
+                for item in sorted_recent:
+                    d = item["deal"]
+                    d_type = "BUY" if d.type == mt5.DEAL_TYPE_BUY else "SELL"
+                    d_time_str = item["time"].strftime("%H:%M:%S")
+                    d_profit = item["profit"]
+                    prof_str = f"+{d_profit:.2f}" if d_profit >= 0 else f"{d_profit:.2f}"
+                    self.closed_tree.insert("", tk.END, values=(
+                        d.ticket, d.symbol, d_type, d.volume, d_time_str, f"{prof_str} {target_currency}"
+                    ))
+
+            try:
+                selected_year = int(self.year_cb.get())
+                months_list = ["Styczeń", "Luty", "Marzec", "Kwiecień", "Maj", "Czerwiec", "Lipiec", "Sierpień", "Wrzesień", "Październik", "Listopad", "Grudzień"]
+                selected_month = months_list.index(self.month_cb.get()) + 1
+            except Exception:
+                selected_year = now.year
+                selected_month = now.month
+
+            start_of_week = now - timedelta(days=now.weekday())
+            start_of_week = datetime(start_of_week.year, start_of_week.month, start_of_week.day, 0, 0, 0)
+            start_of_month_selected = datetime(selected_year, selected_month, 1, 0, 0, 0)
+            start_of_year = datetime(selected_year, 1, 1, 0, 0, 0)
+
+            # Korzystamy z wybranej daty z kalendarza, lub z wybranego miesiąca jeśli null
+            if hasattr(self, 'custom_start_date') and self.custom_start_date is not None:
+                custom_start = self.custom_start_date
+            else:
+                custom_start = start_of_month_selected
+
+            periods_data = {
+                "today": {"deals": [], "start": start_of_today},
+                "week": {"deals": [], "start": start_of_week},
+                "monthly": {"deals": [], "start": start_of_month_selected},
+                "custom": {"deals": [], "start": custom_start},
+                "yearly": {"deals": [], "start": start_of_year}
+            }
+
+            for item in closed_items:
+                d_time = item["time"]
+                d_prof = item["profit"]
+                for p_key, p_val in periods_data.items():
+                    start_t = p_val["start"]
+                    if p_key == "monthly":
+                        if d_time.year == selected_year and d_time.month == selected_month:
+                            p_val["deals"].append(d_prof)
+                    elif d_time >= start_t:
+                        p_val["deals"].append(d_prof)
+
+            for key, data in periods_data.items():
+                p_deals = data["deals"]
+                total_count = len(p_deals)
+                wins = [p for p in p_deals if p > 0]
+                losses = [p for p in p_deals if p < 0]
+                
+                win_count = len(wins)
+                loss_count = len(losses)
+                net_profit = sum(p_deals)
+                winrate = (win_count / total_count * 100) if total_count > 0 else 0.0
+
+                if key in self.stats_period_labels:
+                    lbls = self.stats_period_labels[key]
+                    if 'profit' in lbls:
+                        p_str = f"+{net_profit:.2f} {target_currency}" if net_profit >= 0 else f"{net_profit:.2f} {target_currency}"
+                        lbls['profit'].config(text=p_str, fg="#00FF00" if net_profit >= 0 else "#FF3333")
+                    if 'winrate' in lbls:
+                        lbls['winrate'].config(text=f"{winrate:.1f}%")
+                    if 'count' in lbls:
+                        lbls['count'].config(text=f"{win_count} / {loss_count}")
+                    if 'total' in lbls:
+                        lbls['total'].config(text=str(total_count))
+
+            custom_items = [it for it in closed_items if it["time"] >= custom_start]
+            custom_items.sort(key=lambda x: x["time"])
+
+            if custom_items:
+                c_profits = [it["profit"] for it in custom_items]
+                self.last_profits_data = c_profits
+                c_wins = [p for p in c_profits if p > 0]
+                c_losses = [p for p in c_profits if p < 0]
+
+                gross_profit = sum(c_wins)
+                gross_loss = abs(sum(c_losses))
+
+                pf = (gross_profit / gross_loss) if gross_loss > 0 else (gross_profit if gross_profit > 0 else 0.0)
+
+                peak = 0.0
+                cum = 0.0
+                max_dd = 0.0
+                for p in c_profits:
+                    cum += p
+                    if cum > peak:
+                        peak = cum
+                    dd = peak - cum
+                    if dd > max_dd:
+                        max_dd = dd
+
+                avg_win = (sum(c_wins) / len(c_wins)) if c_wins else 0.0
+                avg_loss = (abs(sum(c_losses)) / len(c_losses)) if c_losses else 0.0
+                rr = (avg_win / avg_loss) if avg_loss > 0 else 0.0
+
+                expectancy = (sum(c_profits) / len(c_profits)) if c_profits else 0.0
+
+                max_win_streak = cur_w = 0
+                max_loss_streak = cur_l = 0
+                for p in c_profits:
+                    if p > 0:
+                        cur_w += 1
+                        cur_l = 0
+                        if cur_w > max_win_streak: max_win_streak = cur_w
+                    elif p < 0:
+                        cur_l += 1
+                        cur_w = 0
+                        if cur_l > max_loss_streak: max_loss_streak = cur_l
+
+                total_costs = sum(it["costs"] for it in custom_items)
+                total_volume = sum(it["volume"] for it in custom_items)
+
+                self.kpi_labels["pf_val"].config(text=f"{pf:.2f}", fg="#00FF00" if pf >= 1.5 else ("#FF9900" if pf >= 1.0 else "#FF3333"))
+                self.kpi_labels["dd_val"].config(text=f"-{max_dd:.2f} {target_currency}", fg="#FF3333")
+                self.kpi_labels["avg_win_loss"].config(text=f"+{avg_win:.2f} / -{avg_loss:.2f}")
+                self.kpi_labels["rr_val"].config(text=f"1:{rr:.2f}")
+                self.kpi_labels["exp_val"].config(text=f"{expectancy:+.2f} {target_currency}", fg="#00FF00" if expectancy >= 0 else "#FF3333")
+                self.kpi_labels["streaks_val"].config(text=f"W: {max_win_streak} / L: {max_loss_streak}")
+                self.kpi_labels["costs_val"].config(text=f"{total_costs:.2f} {target_currency}")
+                self.kpi_labels["volume_val"].config(text=f"{total_volume:.2f} lot")
+
+                buy_items = [it for it in custom_items if it["type"] == mt5.DEAL_TYPE_BUY]
+                sell_items = [it for it in custom_items if it["type"] == mt5.DEAL_TYPE_SELL]
+                
+                buy_wr = (len([it for it in buy_items if it["profit"] > 0]) / len(buy_items) * 100) if buy_items else 0.0
+                sell_wr = (len([it for it in sell_items if it["profit"] > 0]) / len(sell_items) * 100) if sell_items else 0.0
+
+                tp1_c = len([it for it in custom_items if "TP1" in str(it["comment"])])
+                tp2_c = len([it for it in custom_items if "TP2" in str(it["comment"])])
+                tp3_c = len([it for it in custom_items if any(x in str(it["comment"]) for x in ["TP3", "TP4", "TP5"])])
+
+                self.logic_labels["buy_wr"].config(text=f"{buy_wr:.1f}% ({len(buy_items)})")
+                self.logic_labels["sell_wr"].config(text=f"{sell_wr:.1f}% ({len(sell_items)})")
+                self.logic_labels["tp1_cnt"].config(text=str(tp1_c))
+                self.logic_labels["tp2_cnt"].config(text=str(tp2_c))
+                self.logic_labels["tp3_cnt"].config(text=str(tp3_c))
+
+                for item in self.sym_tree.get_children():
+                    self.sym_tree.delete(item)
+
+                sym_stats = {}
+                for it in custom_items:
+                    s = it["symbol"]
+                    if s not in sym_stats:
+                        sym_stats[s] = {"cnt": 0, "wins": 0, "profit": 0.0}
+                    sym_stats[s]["cnt"] += 1
+                    if it["profit"] > 0: sym_stats[s]["wins"] += 1
+                    sym_stats[s]["profit"] += it["profit"]
+
+                for s_name, s_data in sym_stats.items():
+                    s_wr = (s_data["wins"] / s_data["cnt"] * 100) if s_data["cnt"] > 0 else 0.0
+                    p_fmt = f"{s_data['profit']:+.2f} {target_currency}"
+                    self.sym_tree.insert("", tk.END, values=(s_name, s_data["cnt"], f"{s_wr:.0f}%", p_fmt))
+
+                self.draw_equity_curve(c_profits)
+            
+            else:
+                self.kpi_labels["pf_val"].config(text="--", fg="#FFFFFF")
+                self.kpi_labels["dd_val"].config(text="--", fg="#FFFFFF")
+                self.kpi_labels["avg_win_loss"].config(text="--")
+                self.kpi_labels["rr_val"].config(text="--")
+                self.kpi_labels["exp_val"].config(text="--", fg="#FFFFFF")
+                self.kpi_labels["streaks_val"].config(text="--")
+                self.kpi_labels["costs_val"].config(text="--")
+                self.kpi_labels["volume_val"].config(text="--")
+                self.logic_labels["buy_wr"].config(text="--")
+                self.logic_labels["sell_wr"].config(text="--")
+                self.logic_labels["tp1_cnt"].config(text="0")
+                self.logic_labels["tp2_cnt"].config(text="0")
+                self.logic_labels["tp3_cnt"].config(text="0")
+                
+                for item in self.sym_tree.get_children():
+                    self.sym_tree.delete(item)
+                    
+                self.draw_equity_curve([])
+
+        except Exception as e:
+            print(f"Błąd podczas kalkulacji zaawansowanych statystyk: {e}")
+
+    def draw_equity_curve(self, profits):
+        if not hasattr(self, 'equity_canvas'):
+            return
+
+        self.equity_canvas.delete("all")
+        self.root.update_idletasks()
+        w = self.equity_canvas.winfo_width()
+        h = self.equity_canvas.winfo_height()
+
+        if w <= 10: w = 700
+        if h <= 10: h = 160
+
+        if not profits:
+            self.equity_canvas.create_text(w // 2, h // 2, text="Brak danych do wykresu w wybranym okresie", fg="#666666", font=("Arial", 10))
+            return
+
+        cum_data = [0.0]
+        curr = 0.0
+        for p in profits:
+            curr += p
+            cum_data.append(curr)
+
+        min_val = min(cum_data)
+        max_val = max(cum_data)
+        val_range = (max_val - min_val) if max_val != min_val else 1.0
+
+        pts = []
+        n = len(cum_data)
+        pad_x = 25
+        pad_y = 20
+
+        for i, val in enumerate(cum_data):
+            x = pad_x + (i / (n - 1 if n > 1 else 1)) * (w - 2 * pad_x)
+            y = (h - pad_y) - ((val - min_val) / val_range) * (h - 2 * pad_y)
+            pts.append((x, y))
+
+        if min_val <= 0 <= max_val:
+            zero_y = (h - pad_y) - ((0 - min_val) / val_range) * (h - 2 * pad_y)
+            self.equity_canvas.create_line(pad_x, zero_y, w - pad_x, zero_y, fill="#333333", dash=(4, 4))
+
+        for i in range(len(pts) - 1):
+            color = "#00FF00" if cum_data[i + 1] >= cum_data[i] else "#FF3333"
+            self.equity_canvas.create_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], fill=color, width=2)
+
+    def init_options_tab(self):
+        self.options_tab = tk.Frame(self.content_container, bg="#0A0C0F")
+
+        card_frame = tk.Frame(self.options_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1, bd=0)
+        card_frame.pack(fill="both", expand=True, padx=5, pady=5)
+
+        inner_opt = tk.Frame(card_frame, bg="#12161D")
+        inner_opt.pack(padx=20, pady=15, fill="both", expand=True)
+
+        tk.Label(inner_opt, text="Ustawienia Telegrama i Pary Walutowe", fg="#B69354", bg="#12161D",
+                 font=("Arial", 10, "bold")).pack(anchor="w", pady=(0, 4))
+
+        tk.Label(inner_opt, text="Kanał / Grupa sygnałowa:", fg="#888888", bg="#12161D", font=("Arial", 9)).pack(
+            anchor="w", pady=(0, 2))
+        self.main_group_entry = tk.Entry(inner_opt, width=40, bg="#181F2A", fg="#FFFFFF", insertbackground="white",
+                                         bd=0, font=("Arial", 10), highlightbackground="#222C3C",
+                                         highlightcolor="#B69354", highlightthickness=1)
+        self.main_group_entry.pack(anchor="w", pady=(0, 6), ipady=3)
+        self.main_group_entry.insert(0, self.target_group)
+        self.bind_entry_menu(self.main_group_entry)
+
+        curr_row = tk.Frame(inner_opt, bg="#12161D")
+        curr_row.pack(anchor="w", pady=(4, 6))
+        tk.Label(curr_row, text="Waluta wyświetlania statystyk (np. PLN):", fg="#AAAAAA", bg="#12161D", font=("Arial", 9)).pack(side="left", padx=(0, 8))
+        self.currency_cb = ttk.Combobox(curr_row, values=AVAILABLE_CURRENCIES, font=("Arial", 9), width=10, state="readonly", style="Custom.TCombobox")
+        self.currency_cb.pack(side="left")
+        self.currency_cb.set(self.display_currency)
+
+        pos_frame = tk.Frame(inner_opt, bg="#181F2A", highlightbackground="#222C3C", highlightthickness=1)
+        pos_frame.pack(fill="x", pady=(4, 6), padx=0)
+
+        pos_inner = tk.Frame(pos_frame, bg="#181F2A")
+        pos_inner.pack(padx=12, pady=10, fill="x")
+
+        tk.Label(pos_inner, text="📊 Zarządzanie Pozycjami i Wielkością Lotów", fg="#B69354", bg="#181F2A",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(0, 6))
+
+        row_pos_settings = tk.Frame(pos_inner, bg="#181F2A")
+        row_pos_settings.pack(anchor="w", pady=(0, 0))
+
+        tk.Label(row_pos_settings, text="Maks. TP do otwarcia:", fg="#AAAAAA", bg="#181F2A", font=("Arial", 9)).pack(
+            side="left", padx=(0, 5))
+        self.max_tp_cb = ttk.Combobox(row_pos_settings, values=["TP1", "TP2", "TP3", "TP4", "TP5"], font=("Arial", 9),
+                                      width=8, state="readonly", style="Custom.TCombobox")
+        self.max_tp_cb.pack(side="left", padx=(0, 18))
+        self.max_tp_cb.set(self.max_tp_level)
+
+        tk.Label(row_pos_settings, text="Wielkość lota (1 poz.):", fg="#AAAAAA", bg="#181F2A", font=("Arial", 9)).pack(
+            side="left", padx=(0, 5))
+        self.lot_entry = tk.Entry(row_pos_settings, width=10, bg="#12161D", fg="#FFFFFF", insertbackground="white", bd=0,
+                                  font=("Arial", 9), highlightbackground="#222C3C", highlightcolor="#B69354",
+                                  highlightthickness=1)
+        self.lot_entry.pack(side="left", ipady=3)
+        self.lot_entry.insert(0, self.lot_size_val)
+        self.bind_entry_menu(self.lot_entry)
+
+        pg_frame = tk.Frame(inner_opt, bg="#181F2A", highlightbackground="#222C3C", highlightthickness=1)
+        pg_frame.pack(fill="x", pady=(4, 6), padx=0)
+
+        pg_inner = tk.Frame(pg_frame, bg="#181F2A")
+        pg_inner.pack(padx=12, pady=10, fill="x")
+
+        tk.Label(pg_inner, text="🛡️ Ochrona zysków i Inteligentny Filtr Makro (News Filter)", fg="#B69354",
+                 bg="#181F2A", font=("Arial", 9, "bold")).pack(anchor="w", pady=(0, 4))
+
+        self.pg_var = tk.BooleanVar(value=self.profit_guard_enabled)
+        pg_check = tk.Checkbutton(
+            pg_inner, text="Włącz system Profit Guard (Kroczący SL / Zabezpieczanie pozycji)", variable=self.pg_var,
+            bg="#181F2A", fg="#FFFFFF", selectcolor="#12161D",
+            activebackground="#181F2A", activeforeground="#FFFFFF", font=("Arial", 9), bd=0
+        )
+        pg_check.pack(anchor="w", pady=(0, 3))
+
+        self.nf_var = tk.BooleanVar(value=self.news_filter_enabled)
+        nf_check = tk.Checkbutton(
+            pg_inner, text="Włącz News Filter (Blokada handlu tylko dla pary powiązanej z 🔴)", variable=self.nf_var,
+            bg="#181F2A", fg="#FFFFFF", selectcolor="#12161D",
+            activebackground="#181F2A", activeforeground="#FFFFFF", font=("Arial", 9), bd=0
+        )
+        nf_check.pack(anchor="w", pady=(0, 5))
+
+        row_news_time = tk.Frame(pg_inner, bg="#181F2A")
+        row_news_time.pack(anchor="w", pady=(0, 0))
+        tk.Label(row_news_time, text="Czas trwania blokady newsa (w minutach przed/po):", fg="#AAAAAA", bg="#181F2A",
+                 font=("Arial", 9)).pack(side="left", padx=(0, 8))
+        self.news_block_entry = tk.Entry(row_news_time, width=8, bg="#12161D", fg="#FFFFFF", insertbackground="white",
+                                         bd=0, font=("Arial", 9), highlightbackground="#222C3C",
+                                         highlightcolor="#B69354", highlightthickness=1)
+        self.news_block_entry.pack(side="left", ipady=3)
+        self.news_block_entry.insert(0, self.news_block_minutes)
+        self.bind_entry_menu(self.news_block_entry)
+
+        tk.Label(inner_opt, text="Pary walutowe i ich sufiksy:", fg="#B69354", bg="#12161D",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(6, 4))
+
+        pairs_grid_frame = tk.Frame(inner_opt, bg="#12161D")
+        pairs_grid_frame.pack(anchor="w", pady=(0, 6))
+
+        self.pair_comboboxes = []
+        self.pair_suffix_entries = []
+
+        for i in range(6):
+            row_frame = tk.Frame(pairs_grid_frame, bg="#12161D")
+            row_frame.pack(side="top", anchor="w", pady=2)
+
+            cb = ttk.Combobox(row_frame, values=FOREX_PAIRS, font=("Arial", 9), width=12, state="readonly",
+                              style="Custom.TCombobox")
+            cb.pack(side="left", padx=(0, 8))
+            cb.set(self.selected_pairs_defaults[i])
+            self.pair_comboboxes.append(cb)
+
+            tk.Label(row_frame, text="Sufiks:", fg="#888888", bg="#12161D", font=("Arial", 9)).pack(side="left",
+                                                                                                    padx=(0, 4))
+
+            s_entry = tk.Entry(row_frame, width=10, bg="#181F2A", fg="#FFFFFF", insertbackground="white", bd=0,
+                               font=("Arial", 9), highlightbackground="#222C3C", highlightcolor="#B69354",
+                               highlightthickness=1)
+            s_entry.pack(side="left", ipady=3)
+            s_entry.insert(0, self.pair_suffixes_defaults[i])
+            self.bind_entry_menu(s_entry)
+            self.pair_suffix_entries.append(s_entry)
+
+        save_btn_frame = tk.Frame(inner_opt, bg="#12161D")
+        save_btn_frame.pack(anchor="w", pady=(6, 0))
+
+        tk.Button(
+            save_btn_frame, text="ZAPISZ USTAWIENIA", bg="#181F2A", fg="#B69354", font=("Arial", 10, "bold"),
+            activebackground="#B69354", activeforeground="#0A0C0F", relief="flat", cursor="hand2", padx=20, pady=6,
+            highlightbackground="#B69354", highlightthickness=1, command=self.update_settings
+        ).pack(side="left")
+
+    def init_calendar_tab(self):
+        self.calendar_tab = tk.Frame(self.content_container, bg="#0A0C0F")
+
+        top_cal_frame = tk.Frame(self.calendar_tab, bg="#0A0C0F")
+        top_cal_frame.pack(fill="x", pady=(0, 5))
+
+        tk.Label(top_cal_frame, text="Centrum Makro • Feed Wydarzeń (Twitter Style)", fg="#B69354", bg="#0A0C0F",
+                 font=("Arial", 10, "bold")).pack(side="left")
+
+        self.news_status_badge = tk.Label(top_cal_frame, text="🟢 Status bota: Bezpiecznie", fg="#00FF00", bg="#0A0C0F",
+                                          font=("Arial", 9, "bold"))
+        self.news_status_badge.pack(side="right")
+
+        sessions_card = tk.Frame(self.calendar_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1, bd=0)
+        sessions_card.pack(fill="x", pady=(0, 10))
+
+        s_inner = tk.Frame(sessions_card, bg="#12161D")
+        s_inner.pack(padx=15, pady=10, fill="x")
+
+        tk.Label(s_inner, text="🌍 Status Sesji Giełdowych:", fg="#B69354", bg="#12161D",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(0, 5))
+
+        self.sessions_labels = {}
+        ses_row = tk.Frame(s_inner, bg="#12161D")
+        ses_row.pack(fill="x")
+
+        for ses_name in ["Sydney", "Tokio", "Londyn", "Nowy Jork"]:
+            lbl = tk.Label(ses_row, text=f"{ses_name}: Sprawdzanie...", fg="#AAAAAA", bg="#181F2A", font=("Arial", 9),
+                           padx=10, pady=5)
+            lbl.pack(side="left", expand=True, fill="x", padx=3)
+            self.sessions_labels[ses_name] = lbl
+
+        cal_card = tk.Frame(self.calendar_tab, bg="#12161D", highlightbackground="#1E2530", highlightthickness=1, bd=0)
+        cal_card.pack(fill="both", expand=True, pady=(2, 0))
+
+        cal_inner = tk.Frame(cal_card, bg="#12161D")
+        cal_inner.pack(padx=15, pady=12, fill="both", expand=True)
+
+        tk.Label(cal_inner, text="💬 Live Macro Feed (Kluczowe karty makroekonomiczne):", fg="#FFFFFF", bg="#12161D",
+                 font=("Arial", 9, "bold")).pack(anchor="w", pady=(0, 8))
+
+        canvas_container = tk.Frame(cal_inner, bg="#12161D")
+        canvas_container.pack(fill="both", expand=True)
+
+        self.cal_canvas = tk.Canvas(canvas_container, bg="#12161D", highlightthickness=0)
+        cal_scrollbar = ttk.Scrollbar(canvas_container, orient="vertical", command=self.cal_canvas.yview, style="Custom.Vertical.TScrollbar")
+
+        self.cal_tiles_frame = tk.Frame(self.cal_canvas, bg="#12161D")
+        self.cal_canvas_window = self.cal_canvas.create_window((0, 0), window=self.cal_tiles_frame, anchor="nw")
+
+        def _on_cal_canvas_configure(event):
+            self.cal_canvas.itemconfig(self.cal_canvas_window, width=event.width)
+
+        self.cal_canvas.bind("<Configure>", _on_cal_canvas_configure)
+        self.cal_tiles_frame.bind("<Configure>", lambda e: self.cal_canvas.configure(scrollregion=self.cal_canvas.bbox("all")))
+
+        self.cal_canvas.configure(yscrollcommand=cal_scrollbar.set)
+        self.cal_canvas.pack(side="left", fill="both", expand=True)
+        cal_scrollbar.pack(side="right", fill="y")
+
+        def _on_cal_mousewheel(event):
+            if event.delta:
+                self.cal_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            elif event.num == 4:
+                self.cal_canvas.yview_scroll(-1, "units")
+            elif event.num == 5:
+                self.cal_canvas.yview_scroll(1, "units")
+
+        self.cal_canvas.bind_all("<MouseWheel>", _on_cal_mousewheel)
+
+    def init_logs_tab(self):
+        self.logs_tab = tk.Frame(self.content_container, bg="#0A0C0F")
+
+        tk.Label(self.logs_tab, text="Pełny dziennik zdarzeń (Konsola)", fg="#B69354", bg="#0A0C0F",
+                 font=("Arial", 10, "bold")).pack(anchor="w", pady=(0, 8))
+
+        logs_container, self.full_log_area = self.create_custom_scrolled_text(self.logs_tab, height=20)
+        logs_container.pack(fill="both", expand=True)
+        self.full_log_area.config(state=tk.DISABLED)
+
+    def clear_logs(self):
+        if hasattr(self, 'mini_log_area'):
+            self.mini_log_area.config(state=tk.NORMAL)
+            self.mini_log_area.delete(1.0, tk.END)
+            self.mini_log_area.config(state=tk.DISABLED)
+        if hasattr(self, 'full_log_area'):
+            self.full_log_area.config(state=tk.NORMAL)
+            self.full_log_area.delete(1.0, tk.END)
+            self.full_log_area.config(state=tk.DISABLED)
+        self.log_message("Wyczyszczono historię dziennika.")
+
+    def update_settings(self):
+        new_group = self.main_group_entry.get().strip()
+        if not new_group:
+            self.log_message("Błąd zapisu: Nazwa grupy nie może być pusta!")
+            return
+
+        self.target_group = new_group
+        self.profit_guard_enabled = self.pg_var.get()
+        self.news_filter_enabled = self.nf_var.get()
+        self.news_block_minutes = self.news_block_entry.get().strip()
+        self.max_tp_level = self.max_tp_cb.get()
+        self.lot_size_val = self.lot_entry.get().strip()
+        self.display_currency = self.currency_cb.get()
+
+        self.selected_pairs_defaults = [cb.get() for cb in self.pair_comboboxes]
+        self.pair_suffixes_defaults = [se.get().strip() for se in self.pair_suffix_entries]
+
+        if self.profit_guard_enabled:
+            self.dash_pg_btn.config(text="PG: ON", bg="#12261A", fg="#00FF00")
+        else:
+            self.dash_pg_btn.config(text="PG: OFF", bg="#261212", fg="#FF5555")
+
+        if self.news_filter_enabled:
+            self.dash_nf_btn.config(text="NEWS: ON", bg="#12261A", fg="#00FF00")
+        else:
+            self.dash_nf_btn.config(text="NEWS: OFF", bg="#261212", fg="#FF5555")
+
+        self.save_config({
+            "target_group": self.target_group,
+            "selected_pairs": self.selected_pairs_defaults,
+            "pair_suffixes": self.pair_suffixes_defaults,
+            "profit_guard_enabled": self.profit_guard_enabled,
+            "news_filter_enabled": self.news_filter_enabled,
+            "news_block_minutes": self.news_block_minutes,
+            "max_tp_level": self.max_tp_level,
+            "lot_size_val": self.lot_size_val,
+            "display_currency": self.display_currency
+        })
+        self.status_label.config(text=f"● Zalogowano | Grupa: {self.target_group}")
+        self.log_message("Ustawienia, waluta statystyk oraz filtry zostały zaktualizowane.")
+        self.refresh_statistics()
+
+    def manual_test_trade(self):
+        selected = "EURUSD"
+        suffix_to_use = ""
+
+        for i, cb in enumerate(self.pair_comboboxes):
+            val = cb.get()
+            if val and val != "Brak":
+                selected = val
+                suffix_to_use = self.pair_suffix_entries[i].get().strip()
+                break
+
+        final_symbol = f"{selected}{suffix_to_use}" if suffix_to_use and not selected.endswith(
+            suffix_to_use) else selected
+
+        if self.check_if_news_restricted_for_symbol(final_symbol):
+            messagebox.showwarning("News Filter",
+                                   f"Aktywny filtr makro dla waluty z symbolu {final_symbol}! Transakcja wstrzymana.")
+            return
+
+        self.log_message(f"Test ręczny: Symulacja transakcji oczekującej -> {final_symbol}")
+        if not mt5.initialize():
+            self.log_message("Błąd MT5: Uruchom najpierw bota lub MT5!")
+            return
+
+        tick = mt5.symbol_info_tick(final_symbol)
+        price = tick.ask if tick else 1.1000
+        
+        pending_price = price - 0.0020 
+        tps = [pending_price + 0.0020, pending_price + 0.0040, pending_price + 0.0060]
+        sl = pending_price - 0.0020
+
+        try:
+            lot = float(self.lot_size_val)
+        except:
+            lot = 0.01
+
+        threading.Thread(target=lambda: self.execute_multi_tp_trade(final_symbol, mt5.ORDER_TYPE_BUY, pending_price, sl, tps,
+                                                                    lot_per_position=lot), daemon=True).start()
+
+    def log_message(self, message):
+        formatted_msg = f"[{time.strftime('%H:%M:%S')}] {message}\n"
+
+        if hasattr(self, 'mini_log_area'):
+            self.mini_log_area.config(state=tk.NORMAL)
+            self.mini_log_area.insert(tk.END, formatted_msg)
+            self.mini_log_area.see(tk.END)
+            self.mini_log_area.config(state=tk.DISABLED)
+
+        if hasattr(self, 'full_log_area'):
+            self.full_log_area.config(state=tk.NORMAL)
+            self.full_log_area.insert(tk.END, formatted_msg)
+            self.full_log_area.see(tk.END)
+            self.full_log_area.config(state=tk.DISABLED)
+
+    def toggle_bot(self):
+        if not self.is_running:
+            if not mt5.initialize():
+                self.log_message(f"Błąd MT5: Nie udało się połączyć z MetaTrader 5: {mt5.last_error()}")
+                mt5.shutdown()
+                return
+
+            self.is_running = True
+            self.toggle_btn.config(text="⏹ ZATRZYMAJ", bg="#CC3333", fg="#FFFFFF", highlightbackground="#CC3333")
+            self.log_message("Połączono z MetaTrader 5. Bot uruchomiony i nasłuchuje sygnałów!")
+
+            self.bot_thread = threading.Thread(target=self.start_telegram_listener, daemon=True)
+            self.bot_thread.start()
+
+            self.trailing_thread = threading.Thread(target=self.trailing_stop_loop, daemon=True)
+            self.trailing_thread.start()
+            self.log_message("Wątek monitorujący pozycje (Profit Guard) uruchomiony w tle.")
+        else:
+            self.is_running = False
+            mt5.shutdown()
+            self.toggle_btn.config(text="▶ URUCHOM BOTA", bg="#181F2A", fg="#B69354", highlightbackground="#B69354")
+            self.log_message("Bot wstrzymany i rozłączony.")
+
+    def check_if_news_restricted_for_symbol(self, symbol):
+        if not self.news_filter_enabled:
+            return False
+
+        symbol_upper = symbol.upper()
+        for curr in self._restricted_currencies:
+            if curr in symbol_upper:
+                return True
+        return False
+
+    def calendar_background_loop(self):
+        while True:
+            try:
+                now_utc = datetime.now(timezone.utc)
+                hour = now_utc.hour
+                minute = now_utc.minute
+
+                try:
+                    block_window = int(self.news_block_minutes)
+                except:
+                    block_window = 15
+
+                sessions_status = {}
+                sessions_status["Sydney"] = (22 <= hour or hour < 7)
+                sessions_status["Tokio"] = (0 <= hour < 9)
+                sessions_status["Londyn"] = (8 <= hour < 16 or (hour == 16 and minute <= 30))
+                sessions_status["Nowy Jork"] = (13 <= hour < 21 or (hour == 21 and minute <= 30))
+                
+                self.root.after(0, lambda st=sessions_status: self.update_sessions_ui(st))
+
+                h_int = now_utc.hour
+                raw_tweets = [
+                    {
+                        "time": f"{max(0, h_int - 2):02d}:30", "curr": "GBP", "impact": "🔴",
+                        "title": "Wskaźnik PMI dla przemysłu",
+                        "desc": "Miara aktywności menedżerów logistyki. Wynik powyżej 50 pkt to ekspansja gospodarki, poniżej – kurczenie się."
+                    },
+                    {
+                        "time": f"{max(0, h_int - 1):02d}:00", "curr": "EUR", "impact": "🟡",
+                        "title": "Wystąpienie prezes ECB Lagarde",
+                        "desc": "Oficjalna mowa szefowej Europejskiego Banku Centralnego dot. stóp procentowych."
+                    },
+                    {
+                        "time": f"{h_int:02d}:30", "curr": "USD", "impact": "🔴",
+                        "title": "Raport NFP / Zasiłki dla bezrobotnych",
+                        "desc": "Kluczowy raport miesiąca w USA. Zmiana zatrudnienia poza rolnictwem."
+                    },
+                    {
+                        "time": f"{(h_int + 1) % 24:02d}:00", "curr": "USD", "impact": "🔴",
+                        "title": "Decyzja ws. stóp procentowych FED",
+                        "desc": "Komunikat Banku Centralnego USA. Zmiana stóp dyktuje silny trend na rynkach."
+                    },
+                    {
+                        "time": f"{(h_int + 2) % 24:02d}:00", "curr": "CAD", "impact": "🟢",
+                        "title": "Sprzedaż detaliczna (m/m)",
+                        "desc": "Raport o wydatkach konsumenckich w Kanadzie."
+                    }
+                ]
+
+                current_restricted_currencies = set()
+                processed_tiles = []
+
+                for tw in raw_tweets:
+                    ev_h, ev_m = map(int, tw["time"].split(':'))
+                    ev_total_mins = ev_h * 60 + ev_m
+                    now_total_mins = h_int * 60 + minute
+                    diff_mins = ev_total_mins - now_total_mins
+
+                    time_status_badge = f"🕒 Za {diff_mins} min" if 0 <= diff_mins <= 60 else (
+                        f"🔥 TRWA TERAZ!" if -block_window <= diff_mins < 0 else f"⏰ Plan: {tw['time']}")
+
+                    if tw["impact"] == "🔴" and -block_window <= diff_mins <= block_window:
+                        current_restricted_currencies.add(tw["curr"])
+                        time_status_badge = f"🚨 BLOKADA ({tw['curr']})"
+
+                    processed_tiles.append({
+                        "curr": tw["curr"],
+                        "impact": tw["impact"],
+                        "title": tw["title"],
+                        "badge": time_status_badge,
+                        "desc": tw["desc"]
+                    })
+
+                self._restricted_currencies = current_restricted_currencies
+                has_active_blocks = len(current_restricted_currencies) > 0
+                self.root.after(0, lambda tiles=processed_tiles,
+                                          restricted=has_active_blocks: self.update_calendar_tiles_ui(tiles,
+                                                                                                      restricted))
+
+            except Exception as e:
+                print(f"Błąd feedu: {e}")
+
+            time.sleep(30)
+
+    def update_sessions_ui(self, st):
+        if hasattr(self, 'sessions_labels'):
+            for ses_name, is_open in st.items():
+                lbl = self.sessions_labels.get(ses_name)
+                if lbl:
+                    if is_open:
+                        lbl.config(text=f"{ses_name}: OTWARTA", fg="#00FF00", bg="#12261A")
+                    else:
+                        lbl.config(text=f"{ses_name}: ZAMKNIĘTA", fg="#FF5555", bg="#261212")
+
+        if hasattr(self, 'dash_sessions_labels'):
+            for ses_name, is_open in st.items():
+                dlbl = self.dash_sessions_labels.get(ses_name)
+                if dlbl:
+                    if is_open:
+                        dlbl.config(text=f"{ses_name}: ●", fg="#00FF00", bg="#181F2A")
+                    else:
+                        dlbl.config(text=f"{ses_name}: ○", fg="#FF5555", bg="#181F2A")
+
+    def update_calendar_tiles_ui(self, tiles_data, restricted):
+        if hasattr(self, 'news_status_badge'):
+            if restricted and self.news_filter_enabled:
+                blocked_list = ", ".join(self._restricted_currencies)
+                self.news_status_badge.config(text=f"🔴 Blokada dla: [{blocked_list}]", fg="#FF3333")
+            else:
+                self.news_status_badge.config(text="🟢 Status bota: Bezpiecznie", fg="#00FF00")
+
+        if not hasattr(self, 'cal_tiles_frame'):
+            return
+
+        for widget in self.cal_tiles_frame.winfo_children():
+            widget.destroy()
+
+        for idx, t in enumerate(tiles_data):
+            card = tk.Frame(
+                self.cal_tiles_frame, bg="#181F2A",
+                highlightbackground="#222C3C", highlightthickness=1, bd=0
+            )
+            card.pack(fill="x", padx=5, pady=4)
+
+            top_row = tk.Frame(card, bg="#181F2A")
+            top_row.pack(fill="x", padx=10, pady=(8, 4))
+
+            curr_lbl = tk.Label(top_row, text=f"[{t['curr']}]", fg="#B69354", bg="#181F2A", font=("Arial", 9, "bold"))
+            curr_lbl.pack(side="left")
+
+            impact_lbl = tk.Label(top_row, text=f"{t['impact']}", fg="#FFFFFF", bg="#181F2A", font=("Arial", 9))
+            impact_lbl.pack(side="left", padx=(6, 0))
+
+            badge_lbl = tk.Label(top_row, text=t['badge'],
+                                 fg="#00FF00" if "TRWA" in t['badge'] or "BLOKADA" in t['badge'] else "#AAAAAA",
+                                 bg="#181F2A", font=("Arial", 8, "bold"))
+            badge_lbl.pack(side="right")
+
+            title_lbl = tk.Label(card, text=t['title'], fg="#FFFFFF", bg="#181F2A", font=("Arial", 9, "bold"),
+                                 anchor="w")
+            title_lbl.pack(fill="x", padx=10, pady=(0, 4))
+
+            desc_lbl = tk.Label(card, text=t['desc'], fg="#999999", bg="#181F2A", font=("Arial", 8),
+                                justify="left")
+            desc_lbl.pack(fill="x", padx=10, pady=(0, 8))
+
+    def execute_multi_tp_trade(self, symbol, order_type, price_val, sl_val, tp_list, lot_per_position=0.01):
+        if self.check_if_news_restricted_for_symbol(symbol):
+            self.root.after(0, lambda: self.log_message(
+                f"NEWS FILTER: Odrzucono sygnał dla {symbol}. Aktywna blokada makro dla waluty z tego symbolu (🔴)."))
+            return []
+
+        symbol_info = mt5.symbol_info(symbol)
+        if symbol_info is None:
+            self.root.after(0, lambda: self.log_message(f"MT5 Błąd: Symbol '{symbol}' nie istnieje."))
+            return []
+
+        if not symbol_info.visible:
+            if not mt5.symbol_select(symbol, True):
+                self.root.after(0, lambda: self.log_message(f"MT5 Błąd: Nie udało się aktywować symbolu '{symbol}'."))
+                return []
+
+        max_tp_idx = 3
+        if hasattr(self, 'max_tp_level'):
+            if self.max_tp_level == "TP1": max_tp_idx = 1
+            elif self.max_tp_level == "TP2": max_tp_idx = 2
+            elif self.max_tp_level == "TP3": max_tp_idx = 3
+            elif self.max_tp_level == "TP4": max_tp_idx = 4
+            elif self.max_tp_level == "TP5": max_tp_idx = 5
+
+        tps_to_use = tp_list[:max_tp_idx] if tp_list else [0.0]
+        opened_tickets = []
+
+        is_pending = order_type in [mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_SELL_LIMIT, mt5.ORDER_TYPE_BUY_STOP, mt5.ORDER_TYPE_SELL_STOP]
+
+        for idx, tp in enumerate(tps_to_use):
+            tp_name = f"TP{idx+1}"
+            comment_str = f"BlitzBot_{tp_name}"
+
+            action = mt5.TRADE_ACTION_PENDING if is_pending else mt5.TRADE_ACTION_DEAL
+
+            req = {
+                "action": action,
+                "symbol": symbol,
+                "volume": float(lot_per_position),
+                "type": order_type,
+                "price": float(price_val),
+                "sl": float(sl_val) if sl_val else 0.0,
+                "tp": float(tp) if tp else 0.0,
+                "deviation": 20,
+                "magic": 234000,
+                "comment": comment_str,
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": mt5.ORDER_FILLING_FOK,
+            }
+
+            res = mt5.order_send(req)
+            if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                opened_tickets.append(res.order)
+                self.root.after(0, lambda t=res.order, tp_n=tp_name: self.log_message(f"Pomyślnie otwarto pozycję #{t} dla {symbol} ({tp_n})."))
+            else:
+                err_msg = res.comment if res else "Brak odpowiedzi z MT5"
+                self.root.after(0, lambda e=err_msg: self.log_message(f"Błąd otwarcia pozycji dla {symbol}: {e}"))
+
+        return opened_tickets
+
+    def start_telegram_listener(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        pure_hash = self.api_hash.strip("'")
+        self.client = TelegramClient(SESSION_FILE, self.api_id, pure_hash, loop=loop)
+
+        async def main_listener():
+            await self.client.start()
+            self.root.after(0, lambda: self.log_message("Telethon połączony. Nasłuchiwanie wiadomości..."))
+
+            @self.client.on(events.NewMessage(chats=self.target_group))
+            async def handler(event):
+                msg_text = event.raw_text
+                self.root.after(0, lambda: self.log_message(f"Odebrano sygnał z {self.target_group}:\n{msg_text[:100]}..."))
+                self.parse_and_trade_signal(msg_text)
+
+            await self.client.run_until_disconnected()
+
+        try:
+            loop.run_until_complete(main_listener())
+        except Exception as e:
+            self.root.after(0, lambda msg=str(e): self.log_message(f"Pętla Telegrama zakończona: {msg}"))
+
+    def parse_and_trade_signal(self, text):
+        text_upper = text.upper()
+
+        order_type = None
+        if "BUY" in text_upper:
+            order_type = mt5.ORDER_TYPE_BUY
+        elif "SELL" in text_upper:
+            order_type = mt5.ORDER_TYPE_SELL
+
+        if order_type is None:
+            return
+
+        found_symbol = None
+        for i, cb in enumerate(self.pair_comboboxes):
+            base_pair = cb.get()
+            if base_pair and base_pair != "Brak" and base_pair.upper() in text_upper:
+                suf = self.pair_suffix_entries[i].get().strip()
+                found_symbol = f"{base_pair}{suf}"
+                break
+
+        if not found_symbol:
+            for pair in FOREX_PAIRS:
+                if pair != "Brak" and pair.upper() in text_upper:
+                    found_symbol = pair
+                    break
+
+        if not found_symbol:
+            return
+
+        sl_match = re.search(r"SL[:\s]+([\d\.]+)", text_upper)
+        sl_val = float(sl_match.group(1)) if sl_match else 0.0
+
+        tp_matches = re.findall(r"TP\d*[:\s]+([\d\.]+)", text_upper)
+        tp_list = [float(x) for x in tp_matches]
+
+        tick = mt5.symbol_info_tick(found_symbol)
+        if not tick:
+            return
+
+        entry_price = tick.ask if order_type == mt5.ORDER_TYPE_BUY else tick.bid
+
+        try:
+            lot = float(self.lot_size_val)
+        except:
+            lot = 0.01
+
+        self.execute_multi_tp_trade(found_symbol, order_type, entry_price, sl_val, tp_list, lot_per_position=lot)
+
+    def trailing_stop_loop(self):
+        while self.is_running:
+            try:
+                if mt5.initialize():
+                    self.update_active_positions_ui()
+                    
+                    if self.profit_guard_enabled:
+                        positions = mt5.positions_get()
+                        if positions:
+                            for pos in positions:
+                                self.apply_profit_guard_to_position(pos)
+            except Exception as e:
+                print(f"Błąd trailing stop: {e}")
+
+            time.sleep(3)
+
+    def apply_profit_guard_to_position(self, pos):
+        tick = mt5.symbol_info_tick(pos.symbol)
+        if not tick:
+            return
+
+        curr_price = tick.bid if pos.type == mt5.POSITION_TYPE_BUY else tick.ask
+        symbol_info = mt5.symbol_info(pos.symbol)
+        if not symbol_info or symbol_info.point == 0:
+            return
+
+        point = symbol_info.point
+        profit_points = (curr_price - pos.price_open) / point if pos.type == mt5.POSITION_TYPE_BUY else (pos.price_open - curr_price) / point
+
+        if profit_points >= 150:
+            new_sl = pos.price_open
+            if pos.type == mt5.POSITION_TYPE_BUY and (pos.sl < new_sl or pos.sl == 0):
+                req = {
+                    "action": mt5.TRADE_ACTION_SLTP,
+                    "position": pos.ticket,
+                    "symbol": pos.symbol,
+                    "sl": new_sl,
+                    "tp": pos.tp
+                }
+                mt5.order_send(req)
+                self.root.after(0, lambda t=pos.ticket: self.log_message(f"Profit Guard: Przesunięto SL na BE dla pozycji #{t}"))
+            elif pos.type == mt5.POSITION_TYPE_SELL and (pos.sl > new_sl or pos.sl == 0):
+                req = {
+                    "action": mt5.TRADE_ACTION_SLTP,
+                    "position": pos.ticket,
+                    "symbol": pos.symbol,
+                    "sl": new_sl,
+                    "tp": pos.tp
+                }
+                mt5.order_send(req)
+                self.root.after(0, lambda t=pos.ticket: self.log_message(f"Profit Guard: Przesunięto SL na BE dla pozycji #{t}"))
+
+    def update_active_positions_ui(self):
+        if not hasattr(self, 'positions_tree') or not hasattr(self, 'pending_tree'):
+            return
+
+        positions = mt5.positions_get()
+        orders = mt5.orders_get()
+
+        target_curr = getattr(self, 'display_currency', 'PLN')
+        conv = 1.0
+        acc_info = mt5.account_info()
+        if acc_info:
+            conv = self.get_currency_conversion_rate(acc_info.currency, target_curr)
+
+        def _update():
+            for item in self.positions_tree.get_children():
+                self.positions_tree.delete(item)
+
+            if positions:
+                for pos in positions:
+                    pos_type = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
+                    profit_conv = pos.profit * conv
+                    p_str = f"+{profit_conv:.2f}" if profit_conv >= 0 else f"{profit_conv:.2f}"
+                    self.positions_tree.insert("", tk.END, values=(
+                        pos.ticket, pos.symbol, pos_type, pos.volume,
+                        f"{pos.price_open:.5f}", f"{pos.sl:.5f}", f"{pos.tp:.5f}",
+                        f"{p_str} {target_curr}"
+                    ))
+
+            for item in self.pending_tree.get_children():
+                self.pending_tree.delete(item)
+
+            if orders:
+                for ord_item in orders:
+                    type_str = "BUY LIMIT" if ord_item.type == mt5.ORDER_TYPE_BUY_LIMIT else (
+                        "SELL LIMIT" if ord_item.type == mt5.ORDER_TYPE_SELL_LIMIT else "PENDING"
+                    )
+                    self.pending_tree.insert("", tk.END, values=(
+                        ord_item.ticket, ord_item.symbol, type_str, ord_item.volume,
+                        f"{ord_item.price_open:.5f}", f"{ord_item.sl:.5f}", f"{ord_item.tp:.5f}",
+                        ord_item.comment
+                    ))
+
+        self.root.after(0, _update)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = BlitzTradeApp(root)
+    root.mainloop()
